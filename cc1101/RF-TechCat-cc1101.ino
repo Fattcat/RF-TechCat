@@ -1,1369 +1,1652 @@
+/*
+ * ╔═══════════════════════════════════════════════════════╗
+ * ║   ESP32 + CC1101 — Plná podpora RF signálov           ║
+ * ║   Modulácie: 2-FSK, GFSK, ASK/OOK, 4-FSK, MSK         ║
+ * ║   Freq: 300–928 MHz | Prijatie, uloženie, vysielanie  ║
+ * ╚═══════════════════════════════════════════════════════╝
+ * Potrebné knižnice (Arduino Library Manager):
+ *   1. SmartRC-CC1101-Driver-Lib  (autor: LSatan)
+ *   2. rc-switch                  (autor: sui77)
+ *   3. ESPAsyncWebServer          (autor: lacamera / me-no-dev)
+ *   4. AsyncTCP                   (autor: dvarrel)
+ *
+ * Zapojenie CC1101 → ESP32:
+ *   VCC  → 3.3V  (!)
+ *   GND  → GND
+ *   SCK  → GPIO 18
+ *   MISO → GPIO 19
+ *   MOSI → GPIO 23
+ *   CSN  → GPIO 5
+ *   GDO0 → GPIO 2   ← interrupt / RCSwitch príjem
+ *   GDO2 → GPIO 4   ← RCSwitch vysielanie
+ */
+
+#include <SPI.h>
+#include <ELECHOUSE_CC1101_SRC_DRV.h>
+#include <RCSwitch.h>
 #include <WiFi.h>
 #include <AsyncTCP.h>
 #include <ESPAsyncWebServer.h>
 #include <EEPROM.h>
-#include <CC1101.h>  // https://github.com/SpaceTeddy/CC1101
 
-// === WiFi nastavenia ===
-const char* ssid = "ESP32_CC1101";
-const char* password = "12345678";
+// ─── Piny ──────────────────────────────────────────────────────────────────
+#define PIN_SCK   18
+#define PIN_MISO  19
+#define PIN_MOSI  23
+#define PIN_CS     5
+#define PIN_GDO0   2    // RX interrupt & RCSwitch RX
+#define PIN_GDO2   4    // RCSwitch TX
 
-// === CC1101 piny ===
-#define CC1101_CS   5
-#define CC1101_GDO0 4
+// ─── WiFi ──────────────────────────────────────────────────────────────────
+const char* AP_SSID = "CC1101-RF";
+const char* AP_PASS = "rfcontrol";
 
-// === Štruktúra pre kódy (kompatibilná s RCSwitch formátom) ===
-struct CodeItem {
-    long code;
-    int bitLength;   // Dĺžka signálu v bitoch (1-64)
-    char name[33];   // 32 znakov + null terminator
+// ─── Konštanty ─────────────────────────────────────────────────────────────
+#define MAX_CODES        20
+#define RAW_DATA_MAX     58     // max bajtov raw paketu
+#define RECEIVE_TIMEOUT  6000   // ms
+#define ITEM_SLOT_SIZE   128    // bytes per slot in EEPROM (zarovnanie)
+#define EEPROM_SIZE      (MAX_CODES * ITEM_SLOT_SIZE + 4)
+
+// ─── Typy signálov ─────────────────────────────────────────────────────────
+#define SIG_OOK     0   // RCSwitch kód (garážové brány, zásuvky...)
+#define SIG_FSK     1   // FSK/GFSK/MSK raw paket
+
+// ─── Modulácie ─────────────────────────────────────────────────────────────
+#define MOD_2FSK    0
+#define MOD_GFSK    1
+#define MOD_OOK     2
+#define MOD_4FSK    4
+#define MOD_MSK     7
+
+// ─────────────────────────────────────────────────────────────────────────
+// Štruktúra záznamu — packed aby EEPROM.get/put fungovalo bez paddingu
+// ─────────────────────────────────────────────────────────────────────────
+struct __attribute__((packed)) CodeItem {
+    char     name[32];          // meno záznamu (null-terminated)
+    float    frequency;         // MHz (300.0 – 928.0)
+    uint8_t  modulation;        // MOD_* konštanta
+    float    dataRate;          // kBaud
+    float    bandwidth;         // kHz (napr. 58.0, 101.5, 203.0, 325.0, 650.0...)
+    int8_t   txPower;           // dBm (-30, -20, -15, -10, 0, 5, 7, 10, 12)
+    uint8_t  syncMode;          // 0=žiadny, 2=16-bit, 3=30/32bit
+    uint8_t  syncWordH;         // horný bajt sync slova
+    uint8_t  syncWordL;         // dolný bajt sync slova
+    uint8_t  pktLen;            // dĺžka paketu v bajtoch (pre FSK)
+    uint8_t  sigType;           // SIG_OOK alebo SIG_FSK
+
+    // OOK / RCSwitch polia
+    uint32_t rcCode;            // dekódovaný kód
+    uint8_t  rcProtocol;        // RCSwitch protokol (1–12)
+    uint16_t rcPulseLen;        // dĺžka pulzu µs
+    uint8_t  rcBits;            // počet bitov
+
+    // FSK raw paket
+    uint8_t  rawData[RAW_DATA_MAX];
+    uint8_t  rawLen;            // platný počet bajtov v rawData
+
+    int8_t   lastRssi;          // RSSI pri zachytení (dBm)
+    uint8_t  _pad[3];           // zarovnanie na 128B
+    // Skutočná veľkosť: 32+4+1+4+4+1+1+1+1+1+1+4+1+2+1+58+1+1+3 = 122 → s _pad = 125
+    // Slot je 128, zvyšných 3B nepoužité — OK
 };
 
-#define MAX_CODES 20
-#define CODE_ITEM_SIZE sizeof(CodeItem)
-#define EEPROM_SIZE (MAX_CODES * CODE_ITEM_SIZE)
+static_assert(sizeof(CodeItem) <= ITEM_SLOT_SIZE,
+              "CodeItem sa nevojde do slotu! Znížte RAW_DATA_MAX.");
 
-CodeItem savedCodes[MAX_CODES];
-int codeCount = 0;
+// ─────────────────────────────────────────────────────────────────────────
+// Globálne premenné
+// ─────────────────────────────────────────────────────────────────────────
+CodeItem     store[MAX_CODES];
+int          storeCount = 0;
 
-CC1101 radio(CC1101_CS, CC1101_GDO0);
+RCSwitch     rcRX;
+RCSwitch     rcTX;
+
 AsyncWebServer server(80);
 AsyncWebSocket ws("/ws");
 
-// === Pre prijímanie ===
-bool isReceiving = false;
-unsigned long receiveStartTime = 0;
-long lastValidCode = -1;
-int lastValidBitLength = 0;
-String pendingName = "Unknown";
+// Stav zachytávania
+volatile bool rxActive       = false;
+unsigned long rxStartMs      = 0;
+String        rxPendingName  = "Signal";
+uint8_t       rxModulation   = MOD_OOK;
+float         rxFrequency    = 433.92f;
+float         rxDataRate     = 3.79f;
+float         rxBandwidth    = 812.5f;
+int8_t        rxTxPower      = 12;
+uint8_t       rxSyncMode     = 2;
+uint8_t       rxSyncH        = 0xD3;
+uint8_t       rxSyncL        = 0x91;
+uint8_t       rxPktLen       = 10;
 
-// === Pre Rolling Codes ===
-volatile bool rollingShouldStop = false;
+// ─────────────────────────────────────────────────────────────────────────
+// EEPROM
+// ─────────────────────────────────────────────────────────────────────────
+void eepromLoad() {
+    storeCount = 0;
+    uint32_t magic = 0;
+    EEPROM.get(0, magic);
+    if (magic != 0xCC1101AA) {
+        Serial.println("EEPROM: nový / vymazaný");
+        return;
+    }
+    for (int i = 0; i < MAX_CODES; i++) {
+        CodeItem item;
+        EEPROM.get(4 + i * ITEM_SLOT_SIZE, item);
+        if (item.name[0] == '\0' || item.name[0] == (char)0xFF) break;
+        item.name[31] = '\0';
+        if (item.frequency < 300.0f || item.frequency > 928.0f) item.frequency = 433.92f;
+        if (item.rawLen > RAW_DATA_MAX) item.rawLen = 0;
+        store[storeCount++] = item;
+    }
+    Serial.printf("EEPROM: načítaných %d kódov\n", storeCount);
+}
 
-// ✅ FORWARD DEKLARÁCIA
-int getBitLengthForCode(long code);
+void eepromFlush() {
+    uint32_t magic = 0xCC1101AA;
+    EEPROM.put(0, magic);
+    for (int i = 0; i < MAX_CODES; i++) {
+        if (i < storeCount) {
+            EEPROM.put(4 + i * ITEM_SLOT_SIZE, store[i]);
+        } else {
+            CodeItem empty;
+            memset(&empty, 0, sizeof(empty));
+            EEPROM.put(4 + i * ITEM_SLOT_SIZE, empty);
+        }
+    }
+    EEPROM.commit();
+}
 
-// === HTML stránka (skrátená verzia - použite tú istú ako v RCSwitch kóde) ===
-const char index_html[] PROGMEM = R"rawliteral(
-<!DOCTYPE html>
+bool eepromSave(const CodeItem& item) {
+    if (storeCount >= MAX_CODES) return false;
+    store[storeCount++] = item;
+    eepromFlush();
+    return true;
+}
+
+bool eepromDelete(int idx) {
+    if (idx < 0 || idx >= storeCount) return false;
+    for (int i = idx; i < storeCount - 1; i++) store[i] = store[i+1];
+    storeCount--;
+    eepromFlush();
+    return true;
+}
+
+void eepromClear() {
+    storeCount = 0;
+    uint8_t blank = 0;
+    for (int i = 0; i < EEPROM_SIZE; i++) EEPROM.write(i, blank);
+    EEPROM.commit();
+    Serial.println("EEPROM vymazaná");
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// CC1101 konfigurácia
+// ─────────────────────────────────────────────────────────────────────────
+void cc1101Configure(float mhz, uint8_t mod, float drate, float bw,
+                     int8_t power, uint8_t syncMode, uint8_t syncH, uint8_t syncL,
+                     uint8_t pktLen) {
+    ELECHOUSE_cc1101.SetIdle();
+    ELECHOUSE_cc1101.setMHZ(mhz);
+    ELECHOUSE_cc1101.setModulation(mod);
+    ELECHOUSE_cc1101.setDRate(drate);
+    ELECHOUSE_cc1101.setRxBW(bw);
+    ELECHOUSE_cc1101.setPA(power);
+    ELECHOUSE_cc1101.setSyncMode(syncMode);
+    if (syncMode > 0) {
+        ELECHOUSE_cc1101.setSyncWord(syncH, syncL);
+    }
+    if (mod != MOD_OOK) {
+        ELECHOUSE_cc1101.setPktSize(pktLen);
+    }
+    Serial.printf("CC1101 nakonfigurovaný: %.2fMHz | mod=%d | %.2fkBd | BW=%.1fkHz | %ddBm | sync=%d [%02X%02X] | pkt=%d\n",
+                  mhz, mod, drate, bw, power, syncMode, syncH, syncL, pktLen);
+}
+
+void cc1101FromItem(const CodeItem& item) {
+    cc1101Configure(item.frequency, item.modulation, item.dataRate,
+                    item.bandwidth, item.txPower, item.syncMode,
+                    item.syncWordH, item.syncWordL, item.pktLen);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Prepínanie RX / TX
+// ─────────────────────────────────────────────────────────────────────────
+void enterRxOOK() {
+    rcRX.enableReceive(PIN_GDO0);
+    rcRX.resetAvailable();
+    rcTX.disableTransmit();
+    ELECHOUSE_cc1101.SetRx();
+}
+
+void enterRxFSK() {
+    rcRX.disableReceive();
+    rcTX.disableTransmit();
+    ELECHOUSE_cc1101.SetRx();
+}
+
+void enterTxOOK() {
+    rcRX.disableReceive();
+    rcTX.enableTransmit(PIN_GDO2);
+    ELECHOUSE_cc1101.SetTx();
+}
+
+void enterTxFSK() {
+    rcRX.disableReceive();
+    rcTX.disableTransmit();
+    ELECHOUSE_cc1101.SetTx();
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// Vysielanie
+// ─────────────────────────────────────────────────────────────────────────
+void transmitItem(const CodeItem& item, int repeat = 1) {
+    cc1101FromItem(item);
+    delay(10);
+
+    if (item.sigType == SIG_OOK) {
+        enterTxOOK();
+        delay(10);
+        rcTX.setProtocol(item.rcProtocol);
+        rcTX.setPulseLength(item.rcPulseLen);
+        rcTX.setRepeatTransmit(5);
+        for (int r = 0; r < repeat; r++) {
+            rcTX.send(item.rcCode, item.rcBits);
+            if (r < repeat - 1) delay(700);
+        }
+        Serial.printf("TX OOK: kód=%lu proto=%d puls=%dµs bits=%d (%dx)\n",
+                      item.rcCode, item.rcProtocol, item.rcPulseLen, item.rcBits, repeat);
+    } else {
+        enterTxFSK();
+        delay(10);
+        for (int r = 0; r < repeat; r++) {
+            ELECHOUSE_cc1101.SendData(const_cast<uint8_t*>(item.rawData), item.rawLen);
+            if (r < repeat - 1) delay(500);
+        }
+        Serial.printf("TX FSK: %d bajtov (%dx)\n", item.rawLen, repeat);
+    }
+    delay(50);
+
+    // Vrátiť do RX
+    cc1101Configure(rxFrequency, rxModulation, rxDataRate, rxBandwidth,
+                    rxTxPower, rxSyncMode, rxSyncH, rxSyncL, rxPktLen);
+    if (rxModulation == MOD_OOK) enterRxOOK();
+    else                          enterRxFSK();
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// WebSocket broadcast
+// ─────────────────────────────────────────────────────────────────────────
+void wsBroadcast(const String& msg) {
+    ws.textAll(msg);
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// JSON pomôcky
+// ─────────────────────────────────────────────────────────────────────────
+String escapeJson(const char* s) {
+    String out;
+    for (int i = 0; s[i] && i < 32; i++) {
+        char c = s[i];
+        if (c == '"') out += "\\\"";
+        else if (c == '\\') out += "\\\\";
+        else if (c >= 32) out += c;
+    }
+    return out;
+}
+
+String itemToJson(int idx) {
+    const CodeItem& it = store[idx];
+    String raw = "";
+    for (int i = 0; i < it.rawLen; i++) {
+        char h[3];
+        sprintf(h, "%02X", it.rawData[i]);
+        raw += h;
+    }
+    String j = "{";
+    j += "\"id\":"         + String(idx)                    + ",";
+    j += "\"name\":\""     + escapeJson(it.name)            + "\",";
+    j += "\"frequency\":"  + String(it.frequency, 2)        + ",";
+    j += "\"modulation\":" + String(it.modulation)          + ",";
+    j += "\"dataRate\":"   + String(it.dataRate, 2)         + ",";
+    j += "\"bandwidth\":"  + String(it.bandwidth, 1)        + ",";
+    j += "\"txPower\":"    + String(it.txPower)              + ",";
+    j += "\"syncMode\":"   + String(it.syncMode)             + ",";
+    j += "\"syncWordH\":"  + String(it.syncWordH)            + ",";
+    j += "\"syncWordL\":"  + String(it.syncWordL)            + ",";
+    j += "\"pktLen\":"     + String(it.pktLen)               + ",";
+    j += "\"sigType\":"    + String(it.sigType)              + ",";
+    j += "\"rcCode\":"     + String(it.rcCode)               + ",";
+    j += "\"rcProtocol\":" + String(it.rcProtocol)           + ",";
+    j += "\"rcPulseLen\":" + String(it.rcPulseLen)           + ",";
+    j += "\"rcBits\":"     + String(it.rcBits)               + ",";
+    j += "\"rawHex\":\""   + raw                             + "\",";
+    j += "\"rawLen\":"     + String(it.rawLen)               + ",";
+    j += "\"rssi\":"       + String(it.lastRssi)             ;
+    j += "}";
+    return j;
+}
+
+String allItemsJson() {
+    String j = "[";
+    for (int i = 0; i < storeCount; i++) {
+        if (i) j += ",";
+        j += itemToJson(i);
+    }
+    j += "]";
+    return j;
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// HTML / UI
+// ─────────────────────────────────────────────────────────────────────────
+const char HTML[] PROGMEM = R"HTML(<!DOCTYPE html>
 <html lang="sk">
 <head>
-<meta charset="UTF-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
-<title>ESP32 CC1101 Control</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+<title>CC1101 RF Terminal</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Rajdhani:wght@400;600;700&display=swap" rel="stylesheet">
 <style>
-body {font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;background: linear-gradient(135deg, #6a11cb 0%, #2575fc 100%);color: #333;margin: 0;padding: 20px;min-height: 100vh;transition: filter 0.3s ease;}
-.container {max-width: 900px;margin: 0 auto;background: white;border-radius: 15px;box-shadow: 0 10px 30px rgba(0, 0, 0, 0.2);overflow: hidden;}
-header {background: #2c3e50;color: white;padding: 20px;text-align: center;}
-header h1 {margin: 0;font-size: 28px;}
-.content {padding: 20px;}
-.section {margin-bottom: 30px;padding: 20px;background: #f9f9f9;border-radius: 10px;border: 1px solid #e0e0e0;}
-.section h2 {margin-top: 0;color: #2c3e50;border-bottom: 2px solid #3498db;padding-bottom: 10px;}
-input[type="text"], input[type="number"] {width: 100%;padding: 12px;margin: 10px 0;border: 2px solid #ddd;border-radius: 8px;font-size: 16px;box-sizing: border-box;}
-.flex {display: flex;gap: 10px;align-items: center;}
-.flex input {flex: 1;}
-button {background: #3498db;color: white;border: none;padding: 12px 20px;margin: 5px;border-radius: 8px;cursor: pointer;font-size: 16px;transition: background 0.3s;}
-button:hover {background: #2980b9;}
-button.danger {background: #e74c3c;}
-button.danger:hover {background: #c0392b;}
-.placeholder {background: #fffde7;padding: 15px;border-radius: 8px;border: 1px solid #ffe082;font-size: 14px;line-height: 1.6;color: #5d4037;}
-.progress-container {width: 100%;background: #eee;border-radius: 10px;padding: 2px;margin: 10px 0;}
-.progress-bar {height: 20px;border-radius: 8px;background: linear-gradient(90deg, #4caf50, #8bc34a);text-align: center;color: white;font-size: 14px;line-height: 20px;transition: width 0.1s linear;}
-.receive-progress {width: 100%;height: 10px;background: #ddd;border-radius: 5px;overflow: hidden;margin: 10px 0 5px;}
-.receive-fill {height: 100%;width: 0%;background: #2980b9;transition: width 0.1s linear;}
-.signal-animation {height: 100px;margin: 15px 0;background: #000;border-radius: 10px;overflow: hidden;position: relative;border: 1px solid #0f0;box-shadow: 0 0 10px rgba(0, 255, 0, 0.3);}
-#spectrumCanvas {width: 100%;height: 100%;display: block;}
-.frequency-scale {display: flex;justify-content: space-between;margin-top: 5px;font-family: monospace;font-size: 12px;color: #0f0;padding: 0 10px;}
-.codes-list {max-height: 500px;overflow-y: auto;border: 1px solid #ddd;border-radius: 8px;padding: 10px;background: #f8f9fa;}
-.code-item {padding: 12px;margin: 8px 0;background: white;border: 1px solid #ddd;border-radius: 8px;display: flex;justify-content: space-between;align-items: center;font-size: 14px;box-shadow: 0 1px 3px rgba(0,0,0,0.1);}
-.code-info {flex: 1;}
-.code-info strong {font-size: 16px;color: #2c3e50;}
-.code-info code {font-family: monospace;background: #f0f0f0;padding: 4px 8px;border-radius: 4px;color: #c0392b;}
-.code-actions {display: flex;gap: 5px;}
-.code-actions button {padding: 6px 10px;font-size: 14px;}
-.message {margin-top: 10px;padding: 10px;background: #d4edda;color: #155724;border: 1px solid #c3e6cb;border-radius: 5px;display: none;}
-.popup-overlay {position: fixed;top: 0;left: 0;width: 100%;height: 100%;background-color: rgba(0, 0, 0, 0.5);display: flex;align-items: center;justify-content: center;z-index: 1000;opacity: 0;visibility: hidden;transition: opacity 0.3s, visibility 0.3s;}
-.popup-overlay.active {opacity: 1;visibility: visible;}
-.popup-content {background: white;border-radius: 15px;padding: 25px;width: 90%;max-width: 400px;box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);transform: translateY(-50px);opacity: 0;transition: all 0.5s ease;position: relative;}
-.popup-overlay.active .popup-content {transform: translateY(0);opacity: 1;}
-body.popup-active .container {filter: blur(3px);}
-.popup-header {display: flex;justify-content: space-between;align-items: center;margin-bottom: 20px;padding-bottom: 10px;border-bottom: 2px solid #eee;}
-.popup-header h3 {margin: 0;color: #333;font-size: 20px;}
-.popup-close {background: none;border: none;font-size: 24px;color: #e74c3c;cursor: pointer;width: 30px;height: 30px;display: flex;align-items: center;justify-content: center;border-radius: 50%;transition: background-color 0.3s;}
-.popup-close:hover {background-color: #f8f9fa;}
-.popup-message {padding: 15px;border-radius: 8px;margin-bottom: 20px;text-align: center;font-weight: bold;}
-.popup-success {background-color: #d4edda;color: #155724;border: 1px solid #c3e6cb;}
-.popup-error {background-color: #f8d7da;color: #721c24;border: 1px solid #f5c6cb;}
-.popup-data {background-color: #f8f9fa;border-radius: 8px;padding: 15px;margin-bottom: 15px;}
-.popup-data-item {display: flex;justify-content: space-between;padding: 8px 0;border-bottom: 1px solid #eee;}
-.popup-data-item:last-child {border-bottom: none;}
-.popup-data-label {font-weight: bold;color: #555;}
-.popup-data-value {color: #333;}
-.popup-code {font-family: monospace;background-color: #e9ecef;padding: 3px 6px;border-radius: 4px;font-weight: normal;}
-.popup-timer {text-align: center;font-size: 12px;color: #6c757d;margin-top: 10px;}
+:root {
+  --bg:       #0a0d0f;
+  --bg2:      #0f1419;
+  --bg3:      #141c24;
+  --border:   #1e3a4a;
+  --amber:    #ffb300;
+  --amber2:   #ff8f00;
+  --cyan:     #00e5ff;
+  --green:    #00e676;
+  --red:      #ff1744;
+  --blue:     #2979ff;
+  --purple:   #d500f9;
+  --text:     #cfd8dc;
+  --dim:      #546e7a;
+  --mono:     'Share Tech Mono', monospace;
+  --sans:     'Rajdhani', sans-serif;
+}
+*, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+html { font-size: 15px; }
+body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  min-height: 100vh;
+  overflow-x: hidden;
+}
+
+/* Scanlines effect */
+body::before {
+  content: '';
+  position: fixed; inset: 0;
+  background: repeating-linear-gradient(0deg,
+    transparent, transparent 2px,
+    rgba(0,0,0,.05) 2px, rgba(0,0,0,.05) 4px);
+  pointer-events: none; z-index: 9999;
+}
+
+/* ── Header ── */
+.hdr {
+  background: linear-gradient(135deg, #0d1b2a 0%, #0a2540 100%);
+  border-bottom: 2px solid var(--amber);
+  padding: 14px 20px;
+  display: flex; align-items: center; gap: 14px;
+  position: sticky; top: 0; z-index: 100;
+  box-shadow: 0 4px 20px rgba(0,0,0,.5);
+}
+.hdr-icon { font-size: 28px; }
+.hdr-title {
+  font-family: var(--mono); font-size: 20px;
+  color: var(--amber); letter-spacing: 2px;
+  text-shadow: 0 0 12px rgba(255,179,0,.5);
+}
+.hdr-sub { font-size: 12px; color: var(--dim); letter-spacing: 1px; }
+.hdr-rssi {
+  margin-left: auto; font-family: var(--mono);
+  font-size: 13px; color: var(--green);
+  display: flex; align-items: center; gap: 8px;
+}
+.rssi-dot {
+  width: 8px; height: 8px; border-radius: 50%;
+  background: var(--green);
+  box-shadow: 0 0 8px var(--green);
+  animation: pulse 2s infinite;
+}
+@keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.3} }
+
+/* ── Layout ── */
+.wrap { max-width: 1100px; margin: 0 auto; padding: 16px; }
+.grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media(max-width:700px){ .grid { grid-template-columns: 1fr; } }
+
+/* ── Cards ── */
+.card {
+  background: var(--bg2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.card-full { grid-column: 1 / -1; }
+.card-hdr {
+  background: linear-gradient(90deg, #0d1b2a, transparent);
+  border-bottom: 1px solid var(--border);
+  padding: 10px 14px;
+  display: flex; align-items: center; gap: 8px;
+  font-weight: 700; font-size: 13px;
+  text-transform: uppercase; letter-spacing: 1.5px;
+  color: var(--amber);
+}
+.card-body { padding: 14px; }
+
+/* ── Form controls ── */
+label {
+  display: block; font-size: 11px; color: var(--dim);
+  text-transform: uppercase; letter-spacing: 1px;
+  margin-bottom: 4px; margin-top: 10px;
+}
+label:first-child { margin-top: 0; }
+input[type=text],input[type=number],select {
+  width: 100%;
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 14px;
+  padding: 8px 10px;
+  transition: border-color .2s;
+  appearance: none;
+}
+input:focus, select:focus {
+  outline: none;
+  border-color: var(--amber);
+  box-shadow: 0 0 0 2px rgba(255,179,0,.15);
+}
+select option { background: var(--bg3); }
+
+.row { display: flex; gap: 8px; }
+.row > * { flex: 1; }
+.row > .narrow { flex: 0 0 90px; }
+
+/* ── Buttons ── */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  padding: 9px 14px;
+  border: 1px solid transparent; border-radius: 5px;
+  cursor: pointer; font-family: var(--sans);
+  font-size: 13px; font-weight: 700;
+  letter-spacing: .5px;
+  text-transform: uppercase;
+  transition: all .15s; white-space: nowrap;
+}
+.btn:active { transform: scale(.97); }
+.btn-amber {
+  background: rgba(255,179,0,.12); border-color: var(--amber);
+  color: var(--amber);
+}
+.btn-amber:hover { background: rgba(255,179,0,.22); }
+.btn-amber.active, .btn-amber.recording {
+  background: var(--amber); color: #000;
+  box-shadow: 0 0 12px rgba(255,179,0,.5);
+  animation: glow-amber 1s infinite alternate;
+}
+@keyframes glow-amber { from{box-shadow:0 0 6px rgba(255,179,0,.4)} to{box-shadow:0 0 18px rgba(255,179,0,.8)} }
+.btn-green  { background: rgba(0,230,118,.1); border-color: var(--green); color: var(--green); }
+.btn-green:hover  { background: rgba(0,230,118,.2); }
+.btn-red    { background: rgba(255,23,68,.1); border-color: var(--red); color: var(--red); }
+.btn-red:hover    { background: rgba(255,23,68,.2); }
+.btn-cyan   { background: rgba(0,229,255,.08); border-color: var(--cyan); color: var(--cyan); }
+.btn-cyan:hover   { background: rgba(0,229,255,.16); }
+.btn-blue   { background: rgba(41,121,255,.1); border-color: var(--blue); color: var(--blue); }
+.btn-blue:hover   { background: rgba(41,121,255,.2); }
+.btn-purple { background: rgba(213,0,249,.1); border-color: var(--purple); color: var(--purple); }
+.btn-purple:hover { background: rgba(213,0,249,.2); }
+.btn:disabled { opacity: .35; cursor: not-allowed; transform: none; }
+.btns { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; }
+
+/* ── Badge ── */
+.badge {
+  display: inline-block; padding: 2px 7px;
+  border-radius: 3px; font-family: var(--mono); font-size: 11px;
+  letter-spacing: .5px;
+}
+.badge-ook  { background: rgba(0,230,118,.15); color: var(--green); border: 1px solid rgba(0,230,118,.3); }
+.badge-fsk  { background: rgba(0,229,255,.15); color: var(--cyan);  border: 1px solid rgba(0,229,255,.3); }
+.badge-gfsk { background: rgba(41,121,255,.15);color: var(--blue);  border: 1px solid rgba(41,121,255,.3);}
+.badge-4fsk { background: rgba(213,0,249,.15); color: var(--purple);border: 1px solid rgba(213,0,249,.3); }
+.badge-msk  { background: rgba(255,23,68,.15); color: var(--red);   border: 1px solid rgba(255,23,68,.3);  }
+
+/* ── Receive countdown ── */
+.rx-bar-wrap {
+  margin-top: 10px; height: 4px;
+  background: var(--bg3); border-radius: 2px; overflow: hidden;
+  display: none;
+}
+.rx-bar-fill {
+  height: 100%; width: 100%;
+  background: linear-gradient(90deg, var(--amber), var(--amber2));
+  transform-origin: left;
+  animation: none;
+}
+.rx-bar-wrap.active { display: block; }
+.rx-bar-fill.running {
+  animation: countdown linear 6s forwards;
+}
+@keyframes countdown { from{transform:scaleX(1)} to{transform:scaleX(0)} }
+
+/* ── Notification toast ── */
+#toast {
+  position: fixed; bottom: 20px; left: 50%; transform: translateX(-50%) translateY(80px);
+  background: var(--bg3); border-radius: 8px;
+  padding: 12px 20px; font-size: 14px;
+  border-left: 4px solid var(--green);
+  box-shadow: 0 4px 20px rgba(0,0,0,.5);
+  transition: transform .3s ease; z-index: 9998;
+  max-width: 90vw; text-align: center;
+}
+#toast.show { transform: translateX(-50%) translateY(0); }
+#toast.err  { border-color: var(--red); }
+#toast.info { border-color: var(--cyan); }
+
+/* ── Waveform canvas ── */
+#waveCanvas {
+  width: 100%; height: 70px; display: block;
+  border-radius: 5px; background: #000;
+  border: 1px solid var(--border);
+  margin-top: 8px;
+}
+
+/* ── Signal list ── */
+#sigList { max-height: 520px; overflow-y: auto; }
+.sig-item {
+  background: var(--bg3);
+  border: 1px solid var(--border);
+  border-radius: 6px; padding: 12px;
+  margin-bottom: 8px;
+  transition: border-color .2s;
+}
+.sig-item:hover { border-color: var(--amber); }
+.sig-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.sig-name { font-weight: 700; font-size: 16px; color: #fff; }
+.sig-meta {
+  font-family: var(--mono); font-size: 11px;
+  color: var(--dim); margin-top: 5px;
+  line-height: 1.8;
+}
+.sig-meta span { color: var(--text); }
+.sig-actions { display: flex; gap: 5px; flex-wrap: wrap; margin-top: 8px; }
+.sig-actions .btn { padding: 6px 10px; font-size: 11px; }
+
+/* ── Log ── */
+#logEl {
+  height: 160px; overflow-y: auto;
+  background: #000; border-radius: 5px;
+  border: 1px solid var(--border);
+  padding: 8px 10px;
+  font-family: var(--mono); font-size: 12px;
+  line-height: 1.6;
+}
+.log-rx    { color: var(--green); }
+.log-tx    { color: var(--cyan); }
+.log-err   { color: var(--red); }
+.log-info  { color: var(--amber); }
+.log-sys   { color: var(--dim); }
+
+/* ── Scrollbar ── */
+::-webkit-scrollbar { width: 5px; height: 5px; }
+::-webkit-scrollbar-track { background: var(--bg); }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+
+/* ── Sections ── */
+.section-sep { height: 1px; background: var(--border); margin: 14px 0; }
+.mono { font-family: var(--mono); }
+.val  { color: var(--amber); font-family: var(--mono); }
 </style>
 </head>
 <body>
-<div class="container">
-<header>
-<h1>|RF Control Panel (CC1101)</h1>
-</header>
-<div class="content">
-<div class="section">
-<h2>📊 Stav pamäte</h2>
-<div>Použité: <span id="usedSlots">0</span> / 20 kódov</div>
-<div class="progress-container">
-<div class="progress-bar" id="progressBar" style="width:0%">0%</div>
+
+<div class="hdr">
+  <span class="hdr-icon">📡</span>
+  <div>
+    <div class="hdr-title">CC1101 RF TERMINAL</div>
+    <div class="hdr-sub">300–928 MHz · 2-FSK · GFSK · ASK/OOK · 4-FSK · MSK</div>
+  </div>
+  <div class="hdr-rssi">
+    <span class="rssi-dot" id="rssiBlink"></span>
+    <span id="rssiVal">– dBm</span>
+    &nbsp;|&nbsp;
+    <span id="memInfo">0/20</span>
+  </div>
 </div>
+
+<div class="wrap">
+<div class="grid">
+
+<!-- ── RF Konfigurácia ── -->
+<div class="card">
+  <div class="card-hdr">⚙️ RF Konfigurácia</div>
+  <div class="card-body">
+    <label>Frekvencia (MHz)</label>
+    <input type="number" id="cfgFreq" value="433.92" min="300" max="928" step="0.01">
+
+    <label>Modulácia</label>
+    <select id="cfgMod" onchange="onModChange()">
+      <option value="2">ASK / OOK — diaľkové ovládače, zásuvky</option>
+      <option value="0">2-FSK — senzory, alarmy</option>
+      <option value="1">GFSK — BLE-like, FSK so Gaussom</option>
+      <option value="4">4-FSK — 4-úrovňová FSK</option>
+      <option value="7">MSK — Minimum Shift Keying</option>
+    </select>
+
+    <label>Dátová rýchlosť (kBaud)</label>
+    <input type="number" id="cfgDrate" value="3.79" min="0.6" max="500" step="0.01">
+
+    <label>Šírka pásma RX (kHz)</label>
+    <select id="cfgBW">
+      <option value="58">58 kHz — úzke pásmo</option>
+      <option value="101.5">101.5 kHz</option>
+      <option value="203">203 kHz</option>
+      <option value="325">325.0 kHz</option>
+      <option value="406.25">406 kHz</option>
+      <option value="541.6">541.6 kHz</option>
+      <option value="650">650.4 kHz</option>
+      <option value="812.5" selected>812.5 kHz — OOK optimum</option>
+    </select>
+
+    <label>TX výkon (dBm)</label>
+    <select id="cfgPwr">
+      <option value="-30">–30 dBm</option>
+      <option value="-20">–20 dBm</option>
+      <option value="-15">–15 dBm</option>
+      <option value="-10">–10 dBm</option>
+      <option value="0">0 dBm</option>
+      <option value="5">5 dBm</option>
+      <option value="7">7 dBm</option>
+      <option value="10">10 dBm</option>
+      <option value="12" selected>12 dBm — maximum</option>
+    </select>
+
+    <div id="fskOptions">
+      <label>Sync mód</label>
+      <select id="cfgSyncMode">
+        <option value="0">0 — žiadna synchronizácia</option>
+        <option value="1">1 — 15/16 bitov</option>
+        <option value="2" selected>2 — 16 bitov (odporúčané)</option>
+        <option value="3">3 — 30/32 bitov</option>
+      </select>
+
+      <label>Sync slovo (hex, napr. D391)</label>
+      <input type="text" id="cfgSync" value="D391" maxlength="4" placeholder="D391"
+             pattern="[0-9A-Fa-f]{4}">
+
+      <label>Dĺžka paketu (bajtov, 1–58)</label>
+      <input type="number" id="cfgPktLen" value="10" min="1" max="58">
+    </div>
+  </div>
 </div>
-<div class="section">
-<h2>🔧 Manuálny vstup kódu</h2>
-<input type="text" id="codeInput" placeholder="Zadaj kód (napr. 1234567)" />
-<button onclick="validateAndSaveManualCode()" style="background: #27ae60;">Overiť a uložiť kód</button>
-<div class="placeholder">
-<strong>Podporované kódy:</strong> Celé čísla od 1 do 4294967295 (32-bitové).<br>
-<strong>Nepodporované:</strong> Desatinné čísla, písmená, medzery, znaky ako -, +, @.<br>
-<strong>Príklad:</strong> 1234567 – OK | abc123 – ZLE | 0.5 – ZLE
+
+<!-- ── Zachytenie signálu ── -->
+<div class="card">
+  <div class="card-hdr">📥 Zachytiť signál</div>
+  <div class="card-body">
+    <label>Meno záznamu</label>
+    <input type="text" id="rxName" placeholder="napr. Garáž, Senzor vonku" maxlength="31">
+
+    <div class="rx-bar-wrap" id="rxBarWrap">
+      <div class="rx-bar-fill" id="rxBarFill"></div>
+    </div>
+    <div id="rxStatusText" style="font-size:12px;color:var(--dim);margin-top:6px;min-height:18px;font-family:var(--mono)"></div>
+
+    <div class="btns">
+      <button class="btn btn-amber" id="rxBtn" onclick="startReceive()">▶ Spustiť zachytávanie</button>
+    </div>
+
+    <div class="section-sep"></div>
+    <canvas id="waveCanvas"></canvas>
+
+    <div class="section-sep"></div>
+    <label>OOK Protokol (pre manuálne odosielanie)</label>
+    <div class="row">
+      <div>
+        <label>RCSwitch protokol</label>
+        <select id="ookProto">
+          <option value="1">1 — tri-state (originál)</option>
+          <option value="2">2 — typ B</option>
+          <option value="3">3 — typ C (Intertechno)</option>
+          <option value="4">4 — typ D (Brennenstuhl)</option>
+          <option value="5">5 — typ E (IT)</option>
+          <option value="6">6 — typ F</option>
+          <option value="7">7</option>
+          <option value="8">8</option>
+          <option value="9">9</option>
+          <option value="10">10</option>
+          <option value="11">11</option>
+          <option value="12">12</option>
+        </select>
+      </div>
+      <div>
+        <label>Dĺžka pulzu (µs)</label>
+        <input type="number" id="ookPulse" value="350" min="50" max="5000">
+      </div>
+      <div class="narrow">
+        <label>Bitov</label>
+        <input type="number" id="ookBits" value="24" min="8" max="64">
+      </div>
+    </div>
+  </div>
 </div>
+
+<!-- ── Manuálny OOK ── -->
+<div class="card">
+  <div class="card-hdr">✏️ Manuálny OOK kód</div>
+  <div class="card-body">
+    <label>Kód (číslo)</label>
+    <input type="number" id="manCode" placeholder="napr. 5592371" min="1" max="4294967295">
+    <label>Meno</label>
+    <input type="text" id="manName" placeholder="Meno záznamu" maxlength="31">
+    <div class="btns">
+      <button class="btn btn-green" onclick="saveManual()">💾 Uložiť</button>
+      <button class="btn btn-cyan" onclick="sendManualNow()">📤 Odoslať bez uloženia</button>
+    </div>
+  </div>
 </div>
-<!-- Prijímanie s menom -->
-<div class="section">
-<h2>📥 Prijímanie a ukladanie</h2>
-<div class="flex">
-<input type="text" id="nameInput" placeholder="Názov (napr. Garáž)" />
-<button onclick="receiveAndSave()" id="receiveBtn">Receive & Save</button>
+
+<!-- ── Manuálny FSK raw ── -->
+<div class="card">
+  <div class="card-hdr">🔧 Manuálny FSK paket (HEX)</div>
+  <div class="card-body">
+    <label>Raw HEX dáta (napr. AABBCCDD1122)</label>
+    <input type="text" id="rawHex" placeholder="AABBCCDD..." maxlength="116"
+           style="font-family:var(--mono);letter-spacing:1px">
+    <label>Meno</label>
+    <input type="text" id="rawName" placeholder="Meno záznamu" maxlength="31">
+    <div class="btns">
+      <button class="btn btn-green" onclick="saveRaw()">💾 Uložiť</button>
+      <button class="btn btn-cyan" onclick="sendRawNow()">📤 Odoslať bez uloženia</button>
+    </div>
+  </div>
 </div>
-<button onclick="clearAllCodes()" class="danger">Vymazať všetky kódy</button>
-<!-- Progress bar pri prijímaní -->
-<div class="receive-progress">
-<div class="receive-fill" id="receiveFill"></div>
+
+<!-- ── Uložené signály ── -->
+<div class="card card-full">
+  <div class="card-hdr">
+    💾 Uložené signály
+    <span id="slotBar" style="margin-left:auto;font-size:11px;color:var(--dim)"></span>
+    <button class="btn btn-red" onclick="clearAll()"
+            style="margin-left:12px;padding:4px 10px;font-size:11px">🗑 Vymazať všetky</button>
+  </div>
+  <div class="card-body">
+    <div id="sigList">
+      <div style="color:var(--dim);text-align:center;padding:30px;font-family:var(--mono)">
+        Načítavam záznamy...
+      </div>
+    </div>
+  </div>
 </div>
+
+<!-- ── Log ── -->
+<div class="card card-full">
+  <div class="card-hdr">
+    📋 Systémový log
+    <button class="btn btn-red" onclick="clearLog()"
+            style="margin-left:auto;padding:4px 10px;font-size:11px">Vymazať</button>
+  </div>
+  <div class="card-body">
+    <div id="logEl"></div>
+  </div>
 </div>
-<!-- RF Spektrálna analýza -->
-<div class="section">
-<h2>📡 RF Spektrálna analýza</h2>
-<div class="signal-animation" style="background: #000; border: 1px solid #0f0; box-shadow: 0 0 10px rgba(0, 255, 0, 0.3);">
-<canvas id="spectrumCanvas"></canvas>
-</div>
-<div class="frequency-scale" style="color:#0f0;font-family:monospace;font-size:13px;">
-<span>433.0</span>
-<span>433.4</span>
-<span>433.8</span>
-<span>433.92</span>
-<span>434.2</span>
-<span>434.6</span>
-</div>
-</div>
-<div class="section">
-<h2>📤 Odoslanie kódu</h2>
-<button onclick="transmitCodeWithValidation()">Transmit</button>
-<button onclick="transmit3TimesWithValidation()">Transmit 3x (1s medzera)</button>
-<button onclick="startTransmitLoopWithValidation()">Transmit Loop (ON)</button>
-<button onclick="stopTransmitLoop()" class="danger">Stop Loop</button>
-</div>
-<div class="section">
-<h2>🎲 Rolling Codes</h2>
-<div class="flex">
-<input type="number" id="rollFrom" placeholder="Od" value="1497000" min="1" max="4294967295" step="1" />
-<input type="number" id="rollTo" placeholder="Do" value="1497100" min="1" max="4294967295" step="1" />
-</div>
-<div class="flex" style="margin-top: 10px;">
-<input type="number" id="rollDelay" placeholder="Delay (ms)" value="500" min="50" max="2000" step="50" style="width: 120px;" />
-<button onclick="toggleRollingCodes()" id="rollBtn">▶️ Start RollingCodes</button>
-</div>
-<div class="placeholder" style="font-size: 12px; margin-top: 10px;">
-<strong>ℹ️ Pokyny:</strong>
-<ul style="margin: 5px 0; padding-left: 20px;">
-<li>Minimálny kód: <code>1</code>, Maximálny: <code>4294967295</code> (32-bit)</li>
-<li>Delay: min <code>50ms</code> (rýchle), max <code>2000ms</code> (2s - pomalé, ale spoľahlivé)</li>
-<li>Odporúčaný delay: <code>100-500ms</code> pre väčšinu zariadení</li>
-<li>Po stlačení "Start" sa tlačidlo zmení na "Stop" (červené)</li>
-</ul>
-</div>
-</div>
-<div class="section">
-<h2>📡 Live Log Odoslaných Kódov</h2>
-<div style="display: flex; align-items: center; gap: 20px; margin: 15px 0;">
-<div style="position: relative; width: 120px; height: 120px;">
-<svg viewBox="0 0 100 100" style="transform: rotate(-90deg);">
-<circle cx="50" cy="50" r="45" stroke="#e0e0e0" stroke-width="8" fill="none"/>
-<circle id="progressCircle" cx="50" cy="50" r="45" stroke="#3498db" stroke-width="8" fill="none" stroke-dasharray="283" stroke-dashoffset="283"/>
-</svg>
-<div id="progressText" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 24px; font-weight: bold; color: #333;">0%</div>
-</div>
-<div>
-<div><strong id="progressStatus">Čaká sa na spustenie...</strong></div>
-<div id="progressSubtext" style="font-size: 14px; color: #666;">Celkom: 0/0 kódov</div>
-</div>
-</div>
-<div id="sendLog" style="height: 200px; overflow-y: auto; border: 1px solid #ddd; border-radius: 8px; padding: 10px; background: #f8f9fa; font-family: monospace; font-size: 14px; margin: 10px 0;">
-<div style="color: #666;">Žiadne odoslané kódy</div>
-</div>
-<button onclick="clearSendLog()" class="danger" style="width: 100%; padding: 10px; font-size: 16px; border-radius: 8px;">
-🧹 Clear Send codes
-</button>
-</div>
-<div class="section">
-<h2>💾 Uložené kódy</h2>
-<div id="codesList" class="codes-list">
-Načítavam...
-</div>
-</div>
-<div id="message" class="message"></div>
-</div>
-</div>
-<div id="popupOverlay" class="popup-overlay">
-<div class="popup-content">
-<div class="popup-header">
-<h3 id="popupTitle">RF Signál</h3>
-<button class="popup-close" onclick="closePopup()">×</button>
-</div>
-<div id="popupMessage" class="popup-message"></div>
-<div id="popupData" class="popup-data" style="display: none;">
-<div class="popup-data-item">
-<span class="popup-data-label">Kód:</span>
-<span class="popup-data-value"><code id="popupCode" class="popup-code"></code></span>
-</div>
-<div class="popup-data-item">
-<span class="popup-data-label">Názov:</span>
-<span class="popup-data-value" id="popupName"></span>
-</div>
-<div class="popup-data-item">
-<span class="popup-data-label">Frekvencia:</span>
-<span class="popup-data-value" id="popupFrequency">433.92 MHz</span>
-</div>
-<div class="popup-data-item">
-<span class="popup-data-label">Dĺžka bitov:</span>
-<span class="popup-data-value" id="popupBitLength">24</span>
-</div>
-<div class="popup-data-item" id="popupStatusRow">
-<span class="popup-data-label">Stav:</span>
-<span class="popup-data-value" id="popupStatus"></span>
-</div>
-</div>
-<div class="popup-timer">Okno sa automaticky zatvorí za <span id="popupTimer">5</span> sekúnd</div>
-</div>
-</div>
+
+</div><!-- /grid -->
+</div><!-- /wrap -->
+<div id="toast"></div>
+
 <script>
-let ws = null;
-let popupTimeout = null;
-let popupTimerInterval = null;
-let popupTimerValue = 5;
-let canvas, ctx;
-let spectrumData = new Uint8Array(128);
-let signalAnimationActive = false;
-let signalAnimationEndTime = 0;
-let signalBitLength = 24;
-let loopInterval = null;
-let isRolling = false;
-let sendLogEntries = [];
-let totalCodesToProcess = 0;
-let processedCodesCount = 0;
-let isCurrentlyReceiving = false;
-let pendingReceiveName = "";
-let previousCodeCount = 0;
+// ── State ──────────────────────────────────────────────────────────────────
+let ws, rxTimerId, rssiTimerId;
+let waveCtx, waveW, waveH;
+let wavePoints = [];
+let waveAnimId = null;
+let isReceiving = false;
 
-function initWebSocket() {
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const url = protocol + '//' + window.location.host + '/ws';
+// ── WebSocket ──────────────────────────────────────────────────────────────
+function initWS() {
+  const url = 'ws://' + location.host + '/ws';
   ws = new WebSocket(url);
-  ws.onopen = () => console.log('WebSocket connected');
-  ws.onmessage = (event) => {
-    try {
-      const data = JSON.parse(event.data);
-      if (data.type === 'signal_received') {
-        document.getElementById('receiveFill').style.width = '100%';
-        triggerSignalAnimation(data.bitLength || 24);
-        showPopup('RF Prijímanie', true, {
-          code: data.code,
-          name: data.name,
-          frequency: '433.92 MHz',
-          message: 'Signál úspešne zachytený a uložený!',
-          bitLength: data.bitLength
-        });
-        updateCodesList();
-      } else if (data.type === 'signal_timeout') {
-        document.getElementById('receiveFill').style.width = '100%';
-        showPopup('RF Prijímanie', false, {
-          message: 'Signál nebol zachytený. Skúste to znova.'
-        });
-      } else if (data.type === 'roll_start') {
-        updateProgress(data.total, 0);
-        document.getElementById('progressStatus').textContent = '🔄 Prebieha odosielanie...';
-        document.getElementById('progressStatus').style.color = '#3498db';
-      } else if (data.type === 'roll_progress') {
-        updateProgress(data.total, data.current);
-        if (data.code !== undefined) {
-          addToSendLog(data.code, 'odoslaný');
-          triggerSignalAnimation(24, true);
-        }
-      } else if (data.type === 'roll_complete') {
-        if (data.success) {
-          showPopup('Rolling Codes', true, {
-            message: `✅ Dokončené! Odoslaných ${data.count} kódov za ${data.duration}s`
-          });
-          updateProgress(data.count, data.count);
-          document.getElementById('progressStatus').textContent = '✅ Dokončené!';
-          document.getElementById('progressStatus').style.color = '#27ae60';
-        }
-        resetRollingButton();
-      } else if (data.type === 'roll_stopped') {
-        showPopup('Rolling Codes', true, {
-          message: `⏹️ Zastavené! Odoslaných ${data.count} kódov`
-        });
-        updateProgress(data.count, data.count);
-        document.getElementById('progressStatus').textContent = '⏹️ Zastavené používateľom';
-        document.getElementById('progressStatus').style.color = '#e74c3c';
-        resetRollingButton();
-      }
-    } catch (e) {
-      console.error('WebSocket error:', e);
-    }
+  ws.onopen  = () => sysLog('WS spojenie OK', 'sys');
+  ws.onclose = () => { sysLog('WS odpojený', 'err'); setTimeout(initWS, 3000); };
+  ws.onerror = () => {};
+  ws.onmessage = e => {
+    try { handleWS(JSON.parse(e.data)); } catch(ex) {}
   };
-  ws.onclose = () => setTimeout(initWebSocket, 3000);
 }
 
-function initSpectrum() {
-  canvas = document.getElementById('spectrumCanvas');
-  if (!canvas) return;
-  ctx = canvas.getContext('2d');
-  const dpi = window.devicePixelRatio || 1;
-  canvas.width = canvas.offsetWidth * dpi;
-  canvas.height = 100 * dpi;
-  ctx.scale(dpi, dpi);
-  requestAnimationFrame(updateSpectrum);
-}
-
-function updateSpectrum() {
-  if (!canvas || !ctx) return;
-  const width = canvas.width / (window.devicePixelRatio || 1);
-  const height = canvas.height / (window.devicePixelRatio || 1);
-  
-  for (let i = 0; i < spectrumData.length; i++) {
-    let noise = 5 + Math.random() * 20;
-    if (Math.random() > 0.95) noise += Math.random() * 30;
-    spectrumData[i] = noise;
-  }
-  
-  if (signalAnimationActive && Date.now() < signalAnimationEndTime) {
-    const elapsed = Date.now() - (signalAnimationEndTime - 300);
-    const intensity = Math.sin(elapsed * 0.05) * 50 + 70;
-    const width = signalBitLength >= 32 ? 24 : 16;
-    const center = 64;
-    
-    for (let i = 0; i < width; i++) {
-      const pos = center - width/2 + i;
-      if (pos >= 0 && pos < spectrumData.length) {
-        const distance = Math.abs(i - width/2);
-        const falloff = 1 - (distance / (width/2));
-        spectrumData[pos] = Math.max(spectrumData[pos], intensity * falloff);
-      }
-    }
-  } else {
-    signalAnimationActive = false;
-  }
-  
-  drawSpectrum();
-  requestAnimationFrame(updateSpectrum);
-}
-
-function drawSpectrum() {
-  if (!canvas || !ctx) return;
-  const width = canvas.width / (window.devicePixelRatio || 1);
-  const height = canvas.height / (window.devicePixelRatio || 1);
-  const barWidth = width / spectrumData.length;
-  
-  const gradient = ctx.createLinearGradient(0, 0, 0, height);
-  gradient.addColorStop(0, '#0a0e17');
-  gradient.addColorStop(1, '#1a2332');
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, width, height);
-  
-  for (let i = 0; i < spectrumData.length; i++) {
-    const v = spectrumData[i];
-    const barHeight = (v / 100) * height;
-    const x = i * barWidth;
-    
-    let r, g, b;
-    if (v < 30) { r = 0; g = Math.min(100 + v * 2, 200); b = 50; }
-    else if (v < 60) { r = 200 + v; g = 180; b = 50; }
-    else { r = 255; g = Math.max(0, 255 - (v - 60) * 2); b = Math.max(0, 200 - (v - 60) * 3); }
-    
-    if (v > 85) ctx.fillStyle = `rgb(255, 255, 255)`;
-    else ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
-    
-    ctx.fillRect(x, height - barHeight - 1, barWidth - 1.5, barHeight);
-  }
-  
-  const center = width / 2;
-  ctx.strokeStyle = signalAnimationActive ? 'rgba(255, 50, 50, 0.9)' : 'rgba(100, 255, 100, 0.7)';
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(center, height - 5);
-  ctx.lineTo(center, height - 25);
-  ctx.stroke();
-  
-  ctx.fillStyle = signalAnimationActive ? '#ff5555' : '#55ff55';
-  ctx.font = '12px monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText('433.92 MHz', center, height - 30);
-}
-
-function triggerSignalAnimation(bitLength = 24) {
-  signalAnimationActive = true;
-  signalBitLength = bitLength;
-  signalAnimationEndTime = Date.now() + 300;
-}
-
-function showMessage(text, isError = false) {
-  const msg = document.getElementById('message');
-  if (!msg) return;
-  msg.style.display = 'block';
-  msg.textContent = text;
-  msg.style.background = isError ? '#f8d7da' : '#d4edda';
-  msg.style.color = isError ? '#721c24' : '#155724';
-  setTimeout(() => msg.style.display = 'none', 3000);
-}
-
-function updateMemoryUsage(used) {
-  const percent = Math.round((used / 20) * 100);
-  document.getElementById('usedSlots').textContent = used;
-  const bar = document.getElementById('progressBar');
-  if (bar) {
-    bar.style.width = percent + '%';
-    bar.textContent = percent + '%';
+function handleWS(d) {
+  if (d.type === 'signal_received') {
+    stopRxUI();
+    sysLog(`RX OOK: kód=${d.rcCode} proto=${d.rcProtocol} pulse=${d.rcPulseLen}µs ${d.rcBits}b RSSI=${d.rssi}dBm → "${d.name}"`, 'rx');
+    triggerWave(true, d.rcBits);
+    loadSignals();
+    toast(`✅ Zachytené! Kód: ${d.rcCode}`, 'ok');
+  } else if (d.type === 'fsk_received') {
+    stopRxUI();
+    sysLog(`RX FSK: ${d.rawLen}B RSSI=${d.rssi}dBm hex=${d.rawHex} → "${d.name}"`, 'rx');
+    triggerWave(true, d.rawLen * 8);
+    loadSignals();
+    toast(`✅ FSK paket: ${d.rawLen} bajtov`, 'ok');
+  } else if (d.type === 'signal_timeout') {
+    stopRxUI();
+    sysLog('RX: timeout — žiadny signál', 'err');
+    toast('⚠️ Žiadny signál! Skús stlačiť ovládač.', 'err');
+  } else if (d.type === 'tx_done') {
+    sysLog(`TX: kód=${d.code} odoslaný (${d.repeat}×)`, 'tx');
+    triggerWave(false);
+    toast(`📤 Odoslané!`, 'ok');
+  } else if (d.type === 'rssi') {
+    updateRSSI(d.value);
   }
 }
 
-function updateProgress(total, current) {
-  totalCodesToProcess = total;
-  processedCodesCount = current;
-  const percentage = total > 0 ? Math.round((current / total) * 100) : 0;
-  const circle = document.getElementById('progressCircle');
-  const text = document.getElementById('progressText');
-  const status = document.getElementById('progressStatus');
-  const subtext = document.getElementById('progressSubtext');
-  
-  if (circle && text) {
-    const circumference = 2 * Math.PI * 45;
-    const offset = circumference - (percentage / 100) * circumference;
-    circle.style.strokeDasharray = circumference;
-    circle.style.strokeDashoffset = offset;
-    text.textContent = percentage + '%';
-  }
-  
-  if (status) {
-    if (total === 0) {
-      status.textContent = 'Čaká sa na spustenie...';
-      status.style.color = '#666';
-    } else if (current >= total) {
-      status.textContent = '✅ Dokončené!';
-      status.style.color = '#27ae60';
-    } else {
-      status.textContent = '🔄 Prebieha odosielanie...';
-      status.style.color = '#3498db';
-    }
-  }
-  
-  if (subtext) {
-    subtext.textContent = `Celkom: ${current}/${total} kódov`;
-  }
+// ── RSSI polling ───────────────────────────────────────────────────────────
+function pollRSSI() {
+  fetch('/rssi').then(r => r.json())
+    .then(d => updateRSSI(d.rssi))
+    .catch(() => {});
+}
+function updateRSSI(v) {
+  const el = document.getElementById('rssiVal');
+  el.textContent = v + ' dBm';
+  el.style.color = v > -70 ? 'var(--green)' : v > -90 ? 'var(--amber)' : 'var(--red)';
+  const dot = document.getElementById('rssiBlink');
+  dot.style.background = v > -70 ? 'var(--green)' : v > -90 ? 'var(--amber)' : 'var(--red)';
+  dot.style.boxShadow  = `0 0 8px ${v > -70 ? 'var(--green)' : v > -90 ? 'var(--amber)' : 'var(--red)'}`;
 }
 
-function addToSendLog(code, status = 'odoslaný') {
-  const logDiv = document.getElementById('sendLog');
-  if (!logDiv) return;
-  const timestamp = new Date().toLocaleTimeString();
-  const entry = { code: code, timestamp: timestamp, status: status };
-  sendLogEntries.push(entry);
-  const div = document.createElement('div');
-  div.style.padding = '5px 0';
-  div.style.borderBottom = '1px solid #eee';
-  div.style.color = status === 'chyba' ? '#e74c3c' : '#2c3e50';
-  div.innerHTML = `[${timestamp}] <code style="background: #e9ecef; padding: 2px 4px; border-radius: 3px;">${code}</code> - ${status === 'chyba' ? '❌ Chyba' : '✅ Úspešne'}`;
-  logDiv.appendChild(div);
-  logDiv.scrollTop = logDiv.scrollHeight;
+// ── Modulation change ──────────────────────────────────────────────────────
+function onModChange() {
+  const mod = parseInt(document.getElementById('cfgMod').value);
+  document.getElementById('fskOptions').style.display = mod === 2 ? 'none' : 'block';
 }
 
-function clearSendLog() {
-  const logDiv = document.getElementById('sendLog');
-  if (logDiv) {
-    logDiv.innerHTML = '<div style="color: #666;">Žiadne odoslané kódy</div>';
-  }
-  sendLogEntries = [];
-  updateProgress(0, 0);
-  showMessage('Log odoslaných kódov bol vymazaný');
-}
+// ── Receive ────────────────────────────────────────────────────────────────
+function startReceive() {
+  if (isReceiving) return;
+  const name = document.getElementById('rxName').value.trim() || 'Signal';
+  const mod  = parseInt(document.getElementById('cfgMod').value);
+  const freq = parseFloat(document.getElementById('cfgFreq').value);
+  const dr   = parseFloat(document.getElementById('cfgDrate').value);
+  const bw   = parseFloat(document.getElementById('cfgBW').value);
+  const pwr  = parseInt(document.getElementById('cfgPwr').value);
+  const sm   = parseInt(document.getElementById('cfgSyncMode').value);
+  const sync = document.getElementById('cfgSync').value || 'D391';
+  const pl   = parseInt(document.getElementById('cfgPktLen').value) || 10;
+  const op   = parseInt(document.getElementById('ookProto').value);
+  const opu  = parseInt(document.getElementById('ookPulse').value);
+  const ob   = parseInt(document.getElementById('ookBits').value);
 
-function initializeSendLog() {
-  updateProgress(0, 0);
-}
-
-function updateCodesList() {
-  const list = document.getElementById('codesList');
-  if (!list) return;
-  
-  list.innerHTML = '<p>Načítavam...</p>';
-  
-  fetch('/list', {
-    headers: { 'Cache-Control': 'no-cache' }
-  })
-  .then(response => {
-    if (!response.ok) throw new Error('HTTP ' + response.status);
-    return response.json();
-  })
-  .then(codes => {
-    console.log('✅ Načítané kódy:', codes);
-    list.innerHTML = '';
-    updateMemoryUsage(codes.length);
-    
-    if (codes.length === 0) {
-      list.innerHTML = '<p>Žiadne uložené kódy.</p>';
-      return;
-    }
-    
-    codes.forEach(item => {
-      const div = document.createElement('div');
-      div.className = 'code-item';
-      div.dataset.code = item.code;
-      div.innerHTML = `
-        <div class="code-info">
-          <div><strong>${item.name}</strong></div>
-          <div style="font-family:monospace;color:#c0392b">Kód: ${item.code}</div>
-          <div style="font-family:monospace;color:#666">Bitov: ${item.bitLength}</div>
-        </div>
-        <div class="code-actions">
-          <button onclick="useCode(${item.code})" title="Použiť">📋</button>
-          <button onclick="sendStored(${item.code})" title="Odoslať">📤</button>
-          <button onclick="deleteCode(${item.code})" class="danger" title="Vymazať">🗑️</button>
-        </div>
-      `;
-      list.appendChild(div);
-    });
-  })
-  .catch(err => {
-    console.error('❌ Chyba pri načítaní kódov:', err);
-    list.innerHTML = `<p style="color:red">Chyba: ${err.message}</p>`;
-    showMessage('Chyba pri načítaní kódov!', true);
-  });
-}
-
-function showPopup(title, isSuccess, data = null) {
-  const overlay = document.getElementById('popupOverlay');
-  const messageDiv = document.getElementById('popupMessage');
-  const dataDiv = document.getElementById('popupData');
-  const titleDiv = document.getElementById('popupTitle');
-  const bitLengthDiv = document.getElementById('popupBitLength');
-  
-  if (!overlay || !messageDiv) return;
-  
-  titleDiv.textContent = title;
-  messageDiv.className = isSuccess ? 'popup-message popup-success' : 'popup-message popup-error';
-  messageDiv.textContent = data?.message || (isSuccess ? 'Operácia úspešne dokončená!' : 'Chyba: Operácia zlyhala!');
-  
-  if (data && data.code !== undefined) {
-    dataDiv.style.display = 'block';
-    document.getElementById('popupCode').textContent = data.code;
-    document.getElementById('popupName').textContent = data.name || 'Nezmenovaný';
-    document.getElementById('popupFrequency').textContent = data.frequency || '433.92 MHz';
-    bitLengthDiv.textContent = data.bitLength || '24';
-  } else {
-    dataDiv.style.display = 'none';
-  }
-  
-  document.querySelector('.container').style.filter = 'blur(3px)';
-  overlay.classList.add('active');
-  
-  popupTimerValue = 5;
-  const timerEl = document.getElementById('popupTimer');
-  if (timerEl) timerEl.textContent = popupTimerValue;
-  
-  if (popupTimerInterval) clearInterval(popupTimerInterval);
-  popupTimerInterval = setInterval(() => {
-    popupTimerValue--;
-    if (timerEl) timerEl.textContent = popupTimerValue;
-    if (popupTimerValue <= 0) closePopup();
-  }, 1000);
-  
-  if (popupTimeout) clearTimeout(popupTimeout);
-  popupTimeout = setTimeout(closePopup, 5000);
-}
-
-function closePopup() {
-  const overlay = document.getElementById('popupOverlay');
-  if (!overlay) return;
-  overlay.classList.remove('active');
-  document.querySelector('.container').style.filter = 'none';
-  if (popupTimeout) clearTimeout(popupTimeout);
-  if (popupTimerInterval) clearInterval(popupTimerInterval);
-}
-
-function validateCode(codeStr) {
-  if (!codeStr || codeStr.trim() === '') {
-    return { isValid: false, message: 'Kód nesmie byť prázdny!' };
-  }
-  if (!/^\d+$/.test(codeStr)) {
-    return { isValid: false, message: 'Kód môže obsahovať iba číslice (0-9)!' };
-  }
-  const code = parseInt(codeStr, 10);
-  if (code <= 0) {
-    return { isValid: false, message: 'Kód musí byť väčší ako 0!' };
-  }
-  if (code > 4294967295) {
-    return { isValid: false, message: 'Kód presahuje maximálnu hodnotu 4294967295 (32-bitový limit)!' };
-  }
-  return { isValid: true, code: code, message: 'Kód je platný!' };
-}
-
-function validateAndSaveManualCode() {
-  const codeInput = document.getElementById('codeInput');
-  const codeStr = codeInput.value.trim();
-  const validationResult = validateCode(codeStr);
-  if (!validationResult.isValid) {
-    showPopup('Chyba validácie kódu', false, { message: validationResult.message });
-    return;
-  }
-  const code = validationResult.code;
-  const savedName = "Saved: " + code;
-  showPopup('Manuálny kód', true, {
-    code: code,
-    name: savedName,
-    frequency: '433.92 MHz',
-    message: 'Kód bol úspešne overený a uložený!',
-    status: 'Uložené do pamäte',
-    bitLength: 24
-  });
-  fetch('/saveManual', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'code=' + code + '&name=' + encodeURIComponent(savedName)
-  })
-  .then(() => {
-    showMessage('Kód ' + code + ' úspešne uložený!');
-    updateCodesList();
-  })
-  .catch(error => {
-    console.error('Chyba pri ukladaní:', error);
-    showMessage('Chyba pri ukladaní kódu!', true);
-  });
-}
-
-function transmitCodeWithValidation() {
-  const codeInput = document.getElementById('codeInput');
-  const codeStr = codeInput.value.trim();
-  const validationResult = validateCode(codeStr);
-  if (!validationResult.isValid) {
-    showPopup('Chyba pri odosielaní', false, { message: validationResult.message });
-    return;
-  }
-  const code = validationResult.code;
-  showPopup('RF Odosielanie', true, {
-    code: code,
-    name: 'Odoslaný kód',
-    frequency: '433.92 MHz',
-    message: 'Kód bol úspešne odoslaný!',
-    status: 'Odoslané cez RF'
-  });
-  fetch('/transmit', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'code=' + code
-  })
-  .then(() => showMessage('Kód ' + code + ' úspešne odoslaný!'))
-  .catch(error => {
-    console.error('Chyba pri odosielaní:', error);
-    showMessage('Chyba pri odosielaní kódu!', true);
-  });
-}
-
-function transmit3TimesWithValidation() {
-  const codeInput = document.getElementById('codeInput');
-  const codeStr = codeInput.value.trim();
-  const validationResult = validateCode(codeStr);
-  if (!validationResult.isValid) {
-    showPopup('Chyba pri odosielaní', false, { message: validationResult.message });
-    return;
-  }
-  const code = validationResult.code;
-  showPopup('RF Odosielanie', true, {
-    code: code,
-    name: 'Odoslaný kód (3x)',
-    frequency: '433.92 MHz',
-    message: 'Kód bol úspešne odoslaný 3 krát!',
-    status: 'Odoslané 3x cez RF'
-  });
-  fetch('/transmit3', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'code=' + code
-  })
-  .then(() => showMessage('Kód ' + code + ' úspešne odoslaný 3x!'))
-  .catch(error => {
-    console.error('Chyba pri odosielaní:', error);
-    showMessage('Chyba pri odosielaní kódu!', true);
-  });
-}
-
-function startTransmitLoopWithValidation() {
-  const codeInput = document.getElementById('codeInput');
-  const codeStr = codeInput.value.trim();
-  const validationResult = validateCode(codeStr);
-  if (!validationResult.isValid) {
-    showPopup('Chyba pri odosielaní', false, { message: validationResult.message });
-    return;
-  }
-  const code = validationResult.code;
-  showPopup('RF Odosielanie', true, {
-    code: code,
-    name: 'Loop odosielania',
-    frequency: '433.92 MHz',
-    message: 'Loop odosielania bol spustený!',
-    status: 'Opakované odosielanie'
-  });
-  fetch('/transmit', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'code=' + code
-  })
-  .then(() => {
-    showMessage('Loop odosielania spustený pre kód ' + code + '!');
-    if (loopInterval) clearInterval(loopInterval);
-    loopInterval = setInterval(() => {
-      fetch('/transmit', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: 'code=' + code
-      }).catch(error => console.error('Chyba pri odosielaní v loope:', error));
-    }, 1000);
-  })
-  .catch(error => {
-    console.error('Chyba pri spustení loopu:', error);
-    showMessage('Chyba pri spustení loopu!', true);
-  });
-}
-
-function receiveAndSave() {
-  const name = document.getElementById('nameInput').value.trim() || 'Nezmenovaný';
-  const btn = document.getElementById('receiveBtn');
-  const fill = document.getElementById('receiveFill');
-  
+  isReceiving = true;
+  const btn = document.getElementById('rxBtn');
+  btn.classList.add('recording');
+  btn.textContent = '⏺ Zachytávam...';
   btn.disabled = true;
-  btn.textContent = 'Prijímanie...';
-  fill.style.width = '0%';
-  
-  fetch('/receive', {
-    method: 'POST',
+
+  const bar = document.getElementById('rxBarWrap');
+  const fill = document.getElementById('rxBarFill');
+  bar.classList.add('active');
+  fill.classList.remove('running');
+  void fill.offsetWidth; // reflow
+  fill.classList.add('running');
+
+  document.getElementById('rxStatusText').textContent = '⏳ Stlač tlačidlo na ovládači...';
+
+  const body = `name=${encodeURIComponent(name)}&mod=${mod}&freq=${freq}&dr=${dr}&bw=${bw}&pwr=${pwr}&sm=${sm}&sync=${sync}&pktlen=${pl}&ookproto=${op}&ookpulse=${opu}&ookbits=${ob}`;
+  fetch('/receive', { method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: 'name=' + encodeURIComponent(name)
-  })
-  .then(() => console.log('Prijímanie spustené'))
-  .catch(() => {
-    showMessage('Chyba pri spustení prijímania', true);
-    btn.disabled = false;
-    btn.textContent = 'Receive & Save';
-    fill.style.width = '0%';
-  });
-  
-  // Reset progress baru
-  fill.style.transition = 'none';
-  fill.style.width = '0%';
-  setTimeout(() => {
-    fill.style.transition = 'width 0.1s linear';
-    fill.style.width = '100%';
-  }, 10);
-  
-  // Automatické zastavenie po 3s
-  setTimeout(() => {
-    btn.disabled = false;
-    btn.textContent = 'Receive & Save';
-  }, 3000);
+    body: body
+  }).catch(() => stopRxUI());
+
+  rxTimerId = setTimeout(() => {
+    if (isReceiving) stopRxUI();
+  }, 6500);
 }
 
-function toggleRollingCodes() {
-  const btn = document.getElementById('rollBtn');
-  if (isRolling) {
-    isRolling = false;
-    fetch('/rollStop', { method: 'POST' })
-      .then(() => showMessage('Zastavujem Rolling Codes...'))
-      .catch(err => {
-        console.error('Chyba pri zastavovaní:', err);
-        resetRollingButton();
-      });
-  } else {
-    const fromCode = parseInt(document.getElementById('rollFrom').value);
-    const toCode = parseInt(document.getElementById('rollTo').value);
-    const delayMs = parseInt(document.getElementById('rollDelay').value);
-    
-    if (isNaN(fromCode) || isNaN(toCode) || isNaN(delayMs)) {
-      showPopup('Chyba', false, { message: 'Všetky polia musia byť vyplnené číslami!' });
-      return;
-    }
-    if (fromCode < 1 || fromCode > 4294967295 || toCode < 1 || toCode > 4294967295) {
-      showPopup('Chyba', false, { message: 'Kódy musia byť v rozsahu 1 - 4294967295!' });
-      return;
-    }
-    if (fromCode > toCode) {
-      showPopup('Chyba', false, { message: '"Od" nesmie byť väčšie ako "Do"!' });
-      return;
-    }
-    if (delayMs < 50 || delayMs > 2000) {
-      showPopup('Chyba', false, { message: 'Delay musí byť medzi 50ms a 2000ms!' });
-      return;
-    }
-    
-    clearSendLog();
-    const totalCount = toCode - fromCode + 1;
-    updateProgress(totalCount, 0);
-    isRolling = true;
-    btn.textContent = '⏹️ STOP';
-    btn.style.background = '#e74c3c';
-    btn.style.color = 'white';
-    
-    showPopup('Rolling Codes', true, {
-      message: `Spúšťam od ${fromCode} po ${toCode} s oneskorením ${delayMs}ms`
+function stopRxUI() {
+  isReceiving = false;
+  clearTimeout(rxTimerId);
+  const btn = document.getElementById('rxBtn');
+  btn.classList.remove('recording');
+  btn.textContent = '▶ Spustiť zachytávanie';
+  btn.disabled = false;
+  const bar = document.getElementById('rxBarWrap');
+  bar.classList.remove('active');
+  document.getElementById('rxStatusText').textContent = '';
+}
+
+// ── Manual OOK save / send ────────────────────────────────────────────────
+function buildOOKItem() {
+  return {
+    code:     parseInt(document.getElementById('manCode').value),
+    name:     document.getElementById('manName').value.trim() || 'Manual',
+    freq:     parseFloat(document.getElementById('cfgFreq').value),
+    mod:      parseInt(document.getElementById('cfgMod').value),
+    dr:       parseFloat(document.getElementById('cfgDrate').value),
+    bw:       parseFloat(document.getElementById('cfgBW').value),
+    pwr:      parseInt(document.getElementById('cfgPwr').value),
+    proto:    parseInt(document.getElementById('ookProto').value),
+    pulse:    parseInt(document.getElementById('ookPulse').value),
+    bits:     parseInt(document.getElementById('ookBits').value),
+  };
+}
+
+function saveManual() {
+  const o = buildOOKItem();
+  if (!o.code || o.code < 1) { toast('Neplatný kód!', 'err'); return; }
+  const body = `code=${o.code}&name=${encodeURIComponent(o.name)}&freq=${o.freq}&mod=${o.mod}&dr=${o.dr}&bw=${o.bw}&pwr=${o.pwr}&proto=${o.proto}&pulse=${o.pulse}&bits=${o.bits}`;
+  fetch('/saveManual', { method: 'POST',
+    headers: {'Content-Type':'application/x-www-form-urlencoded'}, body })
+    .then(r => r.text()).then(t => {
+      if (t === 'OK') { toast('💾 Uložené!'); loadSignals(); }
+      else toast('Chyba: ' + t, 'err');
     });
-    
-    fetch('/roll', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: `from=${fromCode}&to=${toCode}&delay=${delayMs}`
-    })
-    .catch(err => {
-      console.error('Chyba pri spúšťaní Rolling Codes:', err);
-      showPopup('Rolling Codes', false, { message: 'Chyba: ' + err.message });
-      resetRollingButton();
+}
+
+function sendManualNow() {
+  const o = buildOOKItem();
+  if (!o.code || o.code < 1) { toast('Neplatný kód!', 'err'); return; }
+  const body = `code=${o.code}&freq=${o.freq}&mod=2&dr=${o.dr}&bw=${o.bw}&pwr=${o.pwr}&proto=${o.proto}&pulse=${o.pulse}&bits=${o.bits}&repeat=1`;
+  fetch('/transmitRaw', { method: 'POST',
+    headers: {'Content-Type':'application/x-www-form-urlencoded'}, body })
+    .then(() => toast('📤 Odosielam...', 'info'));
+}
+
+// ── Manual FSK raw ────────────────────────────────────────────────────────
+function buildFSKItem() {
+  return {
+    hex:  document.getElementById('rawHex').value.replace(/\s/g,'').toUpperCase(),
+    name: document.getElementById('rawName').value.trim() || 'Raw FSK',
+    freq: parseFloat(document.getElementById('cfgFreq').value),
+    mod:  parseInt(document.getElementById('cfgMod').value),
+    dr:   parseFloat(document.getElementById('cfgDrate').value),
+    bw:   parseFloat(document.getElementById('cfgBW').value),
+    pwr:  parseInt(document.getElementById('cfgPwr').value),
+    sm:   parseInt(document.getElementById('cfgSyncMode').value),
+    sync: document.getElementById('cfgSync').value || 'D391',
+    pl:   parseInt(document.getElementById('cfgPktLen').value) || 10,
+  };
+}
+
+function saveRaw() {
+  const o = buildFSKItem();
+  if (!o.hex || o.hex.length < 2) { toast('Zadaj hex dáta!', 'err'); return; }
+  if (o.hex.length % 2 !== 0) { toast('Hex musí mať párny počet znakov!', 'err'); return; }
+  const body = `hex=${o.hex}&name=${encodeURIComponent(o.name)}&freq=${o.freq}&mod=${o.mod}&dr=${o.dr}&bw=${o.bw}&pwr=${o.pwr}&sm=${o.sm}&sync=${o.sync}&pl=${o.pl}`;
+  fetch('/saveRaw', { method: 'POST',
+    headers: {'Content-Type':'application/x-www-form-urlencoded'}, body })
+    .then(r => r.text()).then(t => {
+      if (t === 'OK') { toast('💾 Uložené!'); loadSignals(); }
+      else toast('Chyba: ' + t, 'err');
     });
-  }
 }
 
-function resetRollingButton() {
-  const btn = document.getElementById('rollBtn');
-  if (btn) {
-    btn.textContent = '▶️ Start RollingCodes';
-    btn.style.background = '#3498db';
-    btn.style.color = 'white';
-    isRolling = false;
-  }
+function sendRawNow() {
+  const o = buildFSKItem();
+  if (!o.hex) { toast('Zadaj hex!', 'err'); return; }
+  const body = `hex=${o.hex}&freq=${o.freq}&mod=${o.mod}&dr=${o.dr}&bw=${o.bw}&pwr=${o.pwr}&sm=${o.sm}&sync=${o.sync}&pl=${o.pl}&repeat=1`;
+  fetch('/transmitRawHex', { method: 'POST',
+    headers: {'Content-Type':'application/x-www-form-urlencoded'}, body })
+    .then(() => toast('📤 Odosielam FSK...', 'info'));
 }
 
-function useCode(code) {
-  document.getElementById('codeInput').value = code;
-  showMessage(`Kód ${code} použitý`);
-}
-
-function sendStored(code) {
-  useCode(code);
-  transmitCodeWithValidation();
-}
-
-function stopTransmitLoop() {
-  if (loopInterval) clearInterval(loopInterval);
-  loopInterval = null;
-  showMessage('Loop zastavený');
-  showPopup('RF Odosielanie', true, {
-    message: 'Loop odosielania bol zastavený!',
-    status: 'Odosielanie zastavené'
+// ── Signal list ────────────────────────────────────────────────────────────
+function loadSignals() {
+  fetch('/list').then(r => r.json()).then(arr => {
+    const list = document.getElementById('sigList');
+    document.getElementById('memInfo').textContent = arr.length + '/20';
+    document.getElementById('slotBar').textContent = arr.length + ' / 20 slotov';
+    if (arr.length === 0) {
+      list.innerHTML = '<div style="color:var(--dim);text-align:center;padding:30px;font-family:var(--mono)">Žiadne záznamy</div>';
+      return;
+    }
+    list.innerHTML = arr.map(s => {
+      const modName = ['2-FSK','GFSK','ASK/OOK','?','4-FSK','?','?','MSK'][s.modulation] || '?';
+      const badgeClass = s.modulation === 2 ? 'ook' : s.modulation === 1 ? 'gfsk' : s.modulation === 4 ? '4fsk' : s.modulation === 7 ? 'msk' : 'fsk';
+      const detail = s.sigType === 0
+        ? `kód: <span>${s.rcCode}</span> · proto: <span>${s.rcProtocol}</span> · ${s.rcPulseLen}µs · ${s.rcBits}b`
+        : `raw: <span>${s.rawHex.substring(0,32)}${s.rawHex.length>32?'…':''}</span> · ${s.rawLen}B`;
+      return `<div class="sig-item">
+        <div class="sig-top">
+          <div>
+            <div class="sig-name">${s.name}</div>
+            <div style="margin-top:4px">
+              <span class="badge badge-${badgeClass}">${modName}</span>
+              &nbsp;<span style="font-family:var(--mono);font-size:12px;color:var(--amber)">${s.frequency.toFixed(2)} MHz</span>
+              &nbsp;<span style="font-family:var(--mono);font-size:11px;color:var(--dim)">RSSI ${s.rssi} dBm</span>
+            </div>
+          </div>
+        </div>
+        <div class="sig-meta">${detail}<br>
+          DR: <span>${s.dataRate.toFixed(2)} kBd</span> · BW: <span>${s.bandwidth.toFixed(1)} kHz</span> · TX: <span>${s.txPower} dBm</span>
+          ${s.sigType===1 ? ' · sync: <span>'+s.syncMode+'</span> · pkt: <span>'+s.pktLen+'B</span>' : ''}
+        </div>
+        <div class="sig-actions">
+          <button class="btn btn-green" onclick="transmitId(${s.id},1)">📤 Odoslať</button>
+          <button class="btn btn-amber" onclick="transmitId(${s.id},3)">📤 3×</button>
+          <button class="btn btn-blue"  onclick="copyToForm(${s.id})">✏️ Kopírovať</button>
+          <button class="btn btn-red"   onclick="deleteId(${s.id})">🗑</button>
+        </div>
+      </div>`;
+    }).join('');
   });
 }
 
-function deleteCode(code) {
-  if (confirm('Vymazať tento kód?')) {
-    fetch('/delete?code=' + code, { method: 'GET' })
-      .then(() => {
-        showMessage('Kód vymazaný');
-        updateCodesList();
-        showPopup('Správa systému', true, {
-          code: code,
-          message: 'Kód bol úspešne vymazaný!',
-          status: 'Vymazané z pamäte'
-        });
-      });
-  }
+function transmitId(id, repeat) {
+  fetch('/transmit', { method: 'POST',
+    headers: {'Content-Type':'application/x-www-form-urlencoded'},
+    body: `id=${id}&repeat=${repeat}` })
+    .then(r => r.text()).then(t => {
+      if (t !== 'OK') toast('Chyba: ' + t, 'err');
+    });
 }
 
-function clearAllCodes() {
-  if (confirm('Vymazať všetky kódy?')) {
-    fetch('/clear', { method: 'GET' })
-      .then(() => {
-        showMessage('Všetko vymazané');
-        updateCodesList();
-        showPopup('Správa systému', true, {
-          message: 'Všetky kódy boli úspešne vymazané!',
-          status: 'Pamäť vyčistená'
-        });
-      });
-  }
+function copyToForm(id) {
+  fetch('/list').then(r => r.json()).then(arr => {
+    const s = arr.find(x => x.id === id);
+    if (!s) return;
+    document.getElementById('cfgFreq').value = s.frequency;
+    document.getElementById('cfgMod').value  = s.modulation;
+    document.getElementById('cfgDrate').value= s.dataRate;
+    document.getElementById('cfgPwr').value  = s.txPower;
+    document.getElementById('cfgSyncMode').value = s.syncMode;
+    document.getElementById('cfgSync').value = ('0'+(s.syncWordH).toString(16)).slice(-2).toUpperCase() +
+                                               ('0'+(s.syncWordL).toString(16)).slice(-2).toUpperCase();
+    document.getElementById('cfgPktLen').value   = s.pktLen;
+    onModChange();
+    if (s.sigType === 0) {
+      document.getElementById('manCode').value  = s.rcCode;
+      document.getElementById('manName').value  = s.name;
+      document.getElementById('ookProto').value = s.rcProtocol;
+      document.getElementById('ookPulse').value = s.rcPulseLen;
+      document.getElementById('ookBits').value  = s.rcBits;
+    } else {
+      document.getElementById('rawHex').value  = s.rawHex;
+      document.getElementById('rawName').value = s.name;
+    }
+    toast('✏️ Skopírované do formulára', 'info');
+  });
 }
 
+function deleteId(id) {
+  if (!confirm('Vymazať záznam #' + id + '?')) return;
+  fetch('/delete?id=' + id).then(() => loadSignals());
+  sysLog('Záznam #' + id + ' vymazaný', 'info');
+}
+
+function clearAll() {
+  if (!confirm('Vymazať VŠETKY záznamy?')) return;
+  fetch('/clear').then(() => { loadSignals(); toast('Pamäť vymazaná', 'info'); });
+}
+
+// ── Waveform ──────────────────────────────────────────────────────────────
+function initWave() {
+  const c = document.getElementById('waveCanvas');
+  const dpr = window.devicePixelRatio || 1;
+  c.width  = c.offsetWidth * dpr;
+  c.height = 70 * dpr;
+  waveCtx = c.getContext('2d');
+  waveCtx.scale(dpr, dpr);
+  waveW = c.offsetWidth;
+  waveH = 70;
+  drawIdleWave();
+}
+
+function drawIdleWave() {
+  if (!waveCtx) return;
+  waveCtx.fillStyle = '#000';
+  waveCtx.fillRect(0, 0, waveW, waveH);
+  waveCtx.strokeStyle = 'rgba(80,120,80,.4)';
+  waveCtx.lineWidth = 1;
+  const mid = waveH / 2;
+  waveCtx.beginPath();
+  for (let x = 0; x < waveW; x += 4) {
+    const y = mid + Math.sin(x * 0.1) * 2 + (Math.random() - 0.5) * 4;
+    x === 0 ? waveCtx.moveTo(x, y) : waveCtx.lineTo(x, y);
+  }
+  waveCtx.stroke();
+}
+
+function triggerWave(isRx, bits) {
+  if (!waveCtx) return;
+  if (waveAnimId) { cancelAnimationFrame(waveAnimId); waveAnimId = null; }
+  const segments = Math.min(bits || 24, 48);
+  const color = isRx ? '#00e676' : '#00e5ff';
+  const end = Date.now() + 800;
+  function draw() {
+    waveCtx.fillStyle = 'rgba(0,0,0,.2)';
+    waveCtx.fillRect(0, 0, waveW, waveH);
+    const mid = waveH / 2;
+    waveCtx.strokeStyle = color;
+    waveCtx.lineWidth = 2;
+    waveCtx.shadowColor = color;
+    waveCtx.shadowBlur = 6;
+    waveCtx.beginPath();
+    const sw = waveW / segments;
+    let high = Math.random() > 0.5;
+    for (let i = 0; i < segments; i++) {
+      const x = i * sw;
+      const nx = x + sw;
+      if (i % Math.max(1, Math.floor(segments/8)) === 0) high = !high;
+      const y = high ? mid - 18 : mid + 18;
+      i === 0 ? waveCtx.moveTo(x, y) : waveCtx.lineTo(x, y);
+      waveCtx.lineTo(nx, y);
+    }
+    waveCtx.stroke();
+    waveCtx.shadowBlur = 0;
+    if (Date.now() < end) waveAnimId = requestAnimationFrame(draw);
+    else { waveAnimId = null; setTimeout(drawIdleWave, 300); }
+  }
+  draw();
+}
+
+// ── Toast ─────────────────────────────────────────────────────────────────
+let toastTimer;
+function toast(msg, type = 'ok') {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.className = 'show ' + (type === 'err' ? 'err' : type === 'info' ? 'info' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.className = '', 3500);
+}
+
+// ── Log ───────────────────────────────────────────────────────────────────
+function sysLog(msg, cls = 'sys') {
+  const el = document.getElementById('logEl');
+  const t = new Date().toLocaleTimeString('sk');
+  const d = document.createElement('div');
+  d.className = 'log-' + cls;
+  d.textContent = '[' + t + '] ' + msg;
+  el.appendChild(d);
+  el.scrollTop = el.scrollHeight;
+  // max 200 riadkov
+  while (el.children.length > 200) el.removeChild(el.firstChild);
+}
+
+function clearLog() {
+  document.getElementById('logEl').innerHTML = '';
+}
+
+// ── Init ──────────────────────────────────────────────────────────────────
 window.addEventListener('load', () => {
-  console.log('✅ Stránka načítaná - inicializujem komponenty...');
-  initWebSocket();
-  initSpectrum();
-  updateCodesList();
-  initializeSendLog();
-  
-  const overlay = document.getElementById('popupOverlay');
-  if (overlay) {
-    overlay.addEventListener('click', e => { if (e.target === overlay) closePopup(); });
-  }
+  onModChange();
+  initWave();
+  initWS();
+  loadSignals();
+  rssiTimerId = setInterval(pollRSSI, 3000);
+  sysLog('CC1101 RF Terminal načítaný', 'info');
 });
 </script>
 </body>
-</html>
-)rawliteral";
+</html>)HTML";
 
-// === EEPROM OPERÁCIE ===
-void loadCodesFromEEPROM() {
-  codeCount = 0;
-  for (int i = 0; i < MAX_CODES; i++) {
-    CodeItem item;
-    EEPROM.get(i * CODE_ITEM_SIZE, item);
-    if (item.code == 0 || item.code == 0xFFFFFFFF) break;
-    
-    // Validácia mena
-    bool valid = false;
-    for (int j = 0; j < 32; j++) {
-      char c = item.name[j];
-      if (c == '\0') break;
-      if (c >= 32 && c <= 126) valid = true;
+// ─────────────────────────────────────────────────────────────────────────
+// Pomocné: parsovanie hex stringu na bajty
+// ─────────────────────────────────────────────────────────────────────────
+uint8_t hexCharToByte(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    return 0;
+}
+
+int hexToBytes(const char* hex, uint8_t* out, int maxLen) {
+    int len = strlen(hex);
+    if (len % 2 != 0) return -1;
+    int n = len / 2;
+    if (n > maxLen) n = maxLen;
+    for (int i = 0; i < n; i++) {
+        out[i] = (hexCharToByte(hex[i*2]) << 4) | hexCharToByte(hex[i*2+1]);
     }
-    if (!valid) strcpy(item.name, "Nezmenovaný");
-    
-    // Validácia bitLength
-    if (item.bitLength < 1 || item.bitLength > 64) {
-      item.bitLength = 24;
-    }
-    
-    savedCodes[codeCount++] = item;
-  }
+    return n;
 }
 
-int findCodeIndex(long code) {
-  for (int i = 0; i < codeCount; i++) {
-    if (savedCodes[i].code == code) return i;
-  }
-  return -1;
+// ─────────────────────────────────────────────────────────────────────────
+// WebSocket onEvent
+// ─────────────────────────────────────────────────────────────────────────
+void onWsEvent(AsyncWebSocket*, AsyncWebSocketClient* c,
+               AwsEventType type, void*, uint8_t*, size_t) {
+    if (type == WS_EVT_CONNECT)
+        Serial.printf("WS #%u connected\n", c->id());
+    else if (type == WS_EVT_DISCONNECT)
+        Serial.printf("WS #%u disconnected\n", c->id());
 }
 
-void saveCodeToEEPROM(long code, int bitLength, const char* name) {
-  if (codeCount >= MAX_CODES) return;
-  
-  CodeItem item;
-  item.code = code;
-  item.bitLength = bitLength;
-  
-  strncpy(item.name, name, 31);
-  item.name[31] = '\0';
-  
-  EEPROM.put(codeCount * CODE_ITEM_SIZE, item);
-  EEPROM.commit();
-  savedCodes[codeCount++] = item;
-}
-
-void updateNameInEEPROM(long code, const char* newName) {
-  int index = findCodeIndex(code);
-  if (index == -1) return;
-  
-  strncpy(savedCodes[index].name, newName, 31);
-  savedCodes[index].name[31] = '\0';
-  
-  EEPROM.put(index * CODE_ITEM_SIZE, savedCodes[index]);
-  EEPROM.commit();
-}
-
-void deleteCodeFromEEPROM(long code) {
-  int index = findCodeIndex(code);
-  if (index == -1) return;
-  
-  for (int i = index; i < codeCount - 1; i++) {
-    savedCodes[i] = savedCodes[i + 1];
-  }
-  codeCount--;
-  
-  for (int i = 0; i < MAX_CODES; i++) {
-    if (i < codeCount) {
-      EEPROM.put(i * CODE_ITEM_SIZE, savedCodes[i]);
-    } else {
-      CodeItem empty = {0, 0, ""};
-      EEPROM.put(i * CODE_ITEM_SIZE, empty);
-    }
-  }
-  EEPROM.commit();
-}
-
-void clearAllCodesInEEPROM() {
-  for (int i = 0; i < MAX_CODES; i++) {
-    CodeItem empty = {0, 0, ""};
-    EEPROM.put(i * CODE_ITEM_SIZE, empty);
-  }
-  EEPROM.commit();
-  codeCount = 0;
-}
-
-// === Stav EEPROM ===
-void printEEPROMStatus() {
-  int used = codeCount;
-  int total = MAX_CODES;
-  float percent = (float)used / total * 100;
-  int usedBytes = used * CODE_ITEM_SIZE;
-  Serial.println("\n--- EEPROM Stav ---");
-  Serial.printf("Kódy: %d / %d (%.1f %%)\n", used, total, percent);
-  Serial.printf("Záznam: %d B\n", CODE_ITEM_SIZE);
-  Serial.printf("Použité: %d / %d B\n", usedBytes, EEPROM_SIZE);
-  Serial.println("-------------------");
-}
-
-// === WebSocket Callback ===
-void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
-  if (type == WS_EVT_CONNECT) {
-    Serial.printf("WebSocket Client #%u connected from %s\n", client->id(), client->remoteIP().toString().c_str());
-  } else if (type == WS_EVT_DISCONNECT) {
-    Serial.printf("WebSocket Client #%u disconnected\n", client->id());
-  }
-}
-
-// ✅ KĽÚČOVÁ FUNKCIA: Konverzia long kódu na bajty pre CC1101
-void longToBytes(long value, uint8_t* bytes, int length) {
-  for (int i = 0; i < length; i++) {
-    bytes[i] = (value >> (i * 8)) & 0xFF;
-  }
-}
-
-// ✅ KĽÚČOVÁ FUNKCIA: Odoslanie kódu cez CC1101
-void transmitCodeCC1101(long code, int bitLength) {
-  // CC1101 pracuje s bajtmi, nie s long
-  int byteLength = (bitLength + 7) / 8;
-  uint8_t packet[8] = {0};
-  
-  // Konverzia long na bajty (little-endian)
-  for (int i = 0; i < byteLength && i < 8; i++) {
-    packet[i] = (code >> (i * 8)) & 0xFF;
-  }
-  
-  // Odoslanie cez CC1101
-  radio.setModeIdle();
-  radio.transmit(packet, byteLength);
-  radio.setModeRX();
-  
-  Serial.printf("📤 CC1101 Odoslaný kód: %ld (%d bitov)\n", code, bitLength);
-}
-
-// === Setup ===
+// ─────────────────────────────────────────────────────────────────────────
+// SETUP
+// ─────────────────────────────────────────────────────────────────────────
 void setup() {
-  Serial.begin(115200);
-  
-  // ✅ Inicializácia CC1101
-  if (!radio.begin()) {
-    Serial.println("❌ CC1101 inicializácia zlyhala!");
-    while (1) delay(1000);
-  }
-  
-  // Nastavenie frekvencie na 433.92 MHz
-  radio.setFrequency(433.92);
-  radio.setModulation(CCWOR);  // OOK/ASK modulácia (kompatibilné s RCSwitch)
-  radio.setDeviation(47.6);    // Deviácia pre OOK
-  radio.setChannelBW(325.42);  // Šírka pásma
-  radio.setPower(10);          // Výkon v dBm (0-12)
-  radio.setModeRX();           // Spustiť prijímanie
-  
-  Serial.println("✅ CC1101 inicializovaný na 433.92 MHz");
-  Serial.println("   Modulácia: OOK/ASK");
-  Serial.println("   Výkon: 10 dBm");
-  Serial.println("   Citlivosť: -104 dBm");
-  
-  // WiFi AP
-  WiFi.softAP(ssid, password);
-  Serial.println("");
-  Serial.print("WiFi AP: ");
-  Serial.println(ssid);
-  Serial.print("IP: ");
-  Serial.println(WiFi.softAPIP());
-  
-  // EEPROM
-  EEPROM.begin(EEPROM_SIZE);
-  loadCodesFromEEPROM();
-  
-  Serial.printf("\nsizeof(CodeItem) = %d\n", sizeof(CodeItem));
-  Serial.printf("Debug: codeCount = %d\n", codeCount);
-  for (int i = 0; i < codeCount; i++) {
-    Serial.printf("Kód[%d]: %ld (%d bitov), Meno: %s\n", i, savedCodes[i].code, savedCodes[i].bitLength, savedCodes[i].name);
-  }
-  printEEPROMStatus();
-  
-  // === HTTP HANDLERY ===
-  server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
-    request->send_P(200, "text/html", index_html);
-  });
-  
-  server.on("/list", HTTP_GET, [](AsyncWebServerRequest *request){
-    String json = "[";
-    for (int i = 0; i < codeCount; i++) {
-      String cleanName = "";
-      bool valid = false;
-      for (int j = 0; j < 32; j++) {
-        char c = savedCodes[i].name[j];
-        if (c == '\0') break;
-        if (c >= 32 && c <= 126) {
-          valid = true;
-          if (c == '"') cleanName += "\\\"";
-          else if (c == '\\') cleanName += "\\\\";
-          else if (c == '\n') cleanName += "\\n";
-          else if (c == '\r') cleanName += "\\r";
-          else cleanName += c;
+    Serial.begin(115200);
+    delay(300);
+    Serial.println("\n╔══ CC1101 RF Terminal ══╗");
+    Serial.printf("  CodeItem size = %d B (slot = %d B)\n",
+                  sizeof(CodeItem), ITEM_SLOT_SIZE);
+
+    // ── SPI ───────────────────────────────────────────────────────────────
+    SPI.begin(PIN_SCK, PIN_MISO, PIN_MOSI, PIN_CS);
+
+    // ── CC1101 ────────────────────────────────────────────────────────────
+    ELECHOUSE_cc1101.setSpiPin(PIN_SCK, PIN_MISO, PIN_MOSI, PIN_CS);
+    ELECHOUSE_cc1101.Init();
+    if (!ELECHOUSE_cc1101.getCC1101()) {
+        Serial.println("❌ CC1101 nenájdený! Skontroluj zapojenie SPI.");
+        // Nespúšťame while(1) — necháme bežať web server pre diagnostiku
+    } else {
+        Serial.println("✅ CC1101 detekovaný");
+    }
+
+    // Predvolená konfigurácia: OOK 433.92 MHz
+    cc1101Configure(rxFrequency, rxModulation, rxDataRate, rxBandwidth,
+                    rxTxPower, rxSyncMode, rxSyncH, rxSyncL, rxPktLen);
+    enterRxOOK();
+    rcRX.setReceiveTolerance(60);
+
+    // ── EEPROM ────────────────────────────────────────────────────────────
+    EEPROM.begin(EEPROM_SIZE);
+    eepromLoad();
+
+    // ── WiFi AP ───────────────────────────────────────────────────────────
+    WiFi.softAP(AP_SSID, AP_PASS);
+    Serial.printf("📶 WiFi AP: '%s' pass='%s'\n", AP_SSID, AP_PASS);
+    Serial.printf("🌐 IP: http://%s\n", WiFi.softAPIP().toString().c_str());
+
+    // ──────────────────────────────────────────────────────────────────────
+    // HTTP Routes
+    // ──────────────────────────────────────────────────────────────────────
+    server.on("/", HTTP_GET, [](AsyncWebServerRequest* req) {
+        req->send_P(200, "text/html", HTML);
+    });
+
+    // ── List ──────────────────────────────────────────────────────────────
+    server.on("/list", HTTP_GET, [](AsyncWebServerRequest* req) {
+        String j = "[";
+        for (int i = 0; i < storeCount; i++) {
+            if (i) j += ",";
+            j += itemToJson(i);
         }
-      }
-      if (!valid || cleanName.length() == 0) {
-        cleanName = "Nezmenovaný";
-      }
-      json += "{\"name\":\"" + cleanName + "\",\"code\":" + String(savedCodes[i].code) + ",\"bitLength\":" + String(savedCodes[i].bitLength) + "}";
-      if (i < codeCount - 1) json += ",";
-    }
-    json += "]";
-    
-    AsyncWebServerResponse *response = request->beginResponse(200, "application/json", json);
-    response->addHeader("Cache-Control", "no-cache, no-store, must-revalidate");
-    response->addHeader("Pragma", "no-cache");
-    response->addHeader("Expires", "0");
-    request->send(response);
-  });
-  
-  server.on("/receive", HTTP_POST, [](AsyncWebServerRequest *request){
-    if (request->hasParam("name", true)) {
-      pendingName = request->getParam("name", true)->value();
-    } else {
-      pendingName = "Nezmenovaný";
-    }
-    isReceiving = true;
-    lastValidCode = -1;
-    lastValidBitLength = 0;
-    receiveStartTime = millis();
-    request->send(200, "text/plain", "Prijímanie (3s)...");
-  });
-  
-  server.on("/roll", HTTP_POST, [](AsyncWebServerRequest *request){
-    if (!request->hasParam("from", true) || !request->hasParam("to", true) || !request->hasParam("delay", true)) {
-      request->send(400, "application/json", "{\"success\":false,\"message\":\"Chýbajúce parametre\"}");
-      return;
-    }
-    long fromCode = request->getParam("from", true)->value().toInt();
-    long toCode = request->getParam("to", true)->value().toInt();
-    int delayMs = request->getParam("delay", true)->value().toInt();
-    if (fromCode < 1 || toCode > 4294967295 || fromCode > toCode || delayMs < 50 || delayMs > 2000) {
-      request->send(400, "application/json", "{\"success\":false,\"message\":\"Neplatný rozsah\"}");
-      return;
-    }
-    rollingShouldStop = false;
-    struct RollParams { long fromCode; long toCode; int delayMs; };
-    RollParams *params = new RollParams{fromCode, toCode, delayMs};
-    
-    if (xTaskCreatePinnedToCore(
-      [](void *param) {
-        RollParams *p = (RollParams *)param;
-        long fromCode = p->fromCode;
-        long toCode = p->toCode;
-        int delayMs = p->delayMs;
-        delete p;
-        
-        unsigned long startTime = millis();
-        int count = 0;
-        int totalCount = toCode - fromCode + 1;
-        
-        String startMsg = "{\"type\":\"roll_start\",\"total\":" + String(totalCount) + "}";
-        ws.textAll(startMsg);
-        
-        for (long code = fromCode; code <= toCode; code++) {
-          if (rollingShouldStop) {
-            String stopMsg = "{\"type\":\"roll_stopped\",\"count\":" + String(count) + "}";
-            ws.textAll(stopMsg);
-            break;
-          }
-          
-          // Dynamická dĺžka bitov
-          int bitLength = (code <= 16777215) ? 24 : 32;
-          transmitCodeCC1101(code, bitLength);
-          count++;
-          
-          String progressMsg = "{\"type\":\"roll_progress\",\"current\":" + String(count) + 
-                             ",\"total\":" + String(totalCount) + ",\"code\":" + String(code) + "}";
-          ws.textAll(progressMsg);
-          
-          yield();
-          
-          if (delayMs > 0 && code < toCode) {
-            unsigned long startDelay = millis();
-            while (millis() - startDelay < (unsigned long)delayMs) {
-              yield();
-              if (rollingShouldStop) break;
-              delay(1);
-            }
-            if (rollingShouldStop) {
-              String stopMsg = "{\"type\":\"roll_stopped\",\"count\":" + String(count) + "}";
-              ws.textAll(stopMsg);
-              break;
-            }
-          }
+        j += "]";
+        AsyncWebServerResponse* r = req->beginResponse(200, "application/json", j);
+        r->addHeader("Cache-Control", "no-cache");
+        req->send(r);
+    });
+
+    // ── RSSI ──────────────────────────────────────────────────────────────
+    server.on("/rssi", HTTP_GET, [](AsyncWebServerRequest* req) {
+        int rssi = (int)ELECHOUSE_cc1101.getRssi();
+        req->send(200, "application/json",
+                  "{\"rssi\":" + String(rssi) + "}");
+    });
+
+    // ── Receive ───────────────────────────────────────────────────────────
+    server.on("/receive", HTTP_POST, [](AsyncWebServerRequest* req) {
+        // Načítanie parametrov
+        auto gp = [&](const char* name, const char* def) -> String {
+            return req->hasParam(name, true) ? req->getParam(name, true)->value() : def;
+        };
+        rxPendingName = gp("name", "Signal");
+        rxModulation  = (uint8_t)gp("mod", "2").toInt();
+        rxFrequency   = gp("freq", "433.92").toFloat();
+        rxDataRate    = gp("dr",   "3.79").toFloat();
+        rxBandwidth   = gp("bw",   "812.5").toFloat();
+        rxTxPower     = (int8_t)gp("pwr",  "12").toInt();
+        rxSyncMode    = (uint8_t)gp("sm",  "2").toInt();
+        rxPktLen      = (uint8_t)gp("pktlen", "10").toInt();
+
+        // Sync word
+        String sw = gp("sync", "D391");
+        while (sw.length() < 4) sw = "0" + sw;
+        rxSyncH = strtoul(sw.substring(0, 2).c_str(), nullptr, 16);
+        rxSyncL = strtoul(sw.substring(2, 4).c_str(), nullptr, 16);
+
+        // OOK špecifické
+        // Uložíme do globálov pre loop()
+        // (reuse rxModulation ako SIG_OOK / SIG_FSK selector)
+
+        // Prekonfigurovať CC1101 pre zadané parametre
+        cc1101Configure(rxFrequency, rxModulation, rxDataRate, rxBandwidth,
+                        rxTxPower, rxSyncMode, rxSyncH, rxSyncL, rxPktLen);
+
+        if (rxModulation == MOD_OOK) {
+            enterRxOOK();
+            rcRX.resetAvailable();
+        } else {
+            enterRxFSK();
         }
-        
-        unsigned long duration = millis() - startTime;
-        float seconds = duration / 1000.0;
-        if (!rollingShouldStop) {
-          String resultMsg = "{\"type\":\"roll_complete\",\"success\":true,\"count\":" + 
-                           String(count) + ",\"duration\":" + String(seconds, 2) + "}";
-          ws.textAll(resultMsg);
+
+        rxActive   = true;
+        rxStartMs  = millis();
+
+        // Parametre OOK uložíme do "zásobníka" pre loop
+        // (ako globálne premenné)
+
+        req->send(200, "text/plain", "OK");
+        Serial.printf("▶ Zachytávanie: mod=%d freq=%.2f dr=%.2f bw=%.1f\n",
+                      rxModulation, rxFrequency, rxDataRate, rxBandwidth);
+    });
+
+    // ── Transmit by ID ────────────────────────────────────────────────────
+    server.on("/transmit", HTTP_POST, [](AsyncWebServerRequest* req) {
+        if (!req->hasParam("id", true)) {
+            req->send(400, "text/plain", "Chýba id");
+            return;
         }
-        vTaskDelete(NULL);
-      },
-      "RollingTask",
-      8192,
-      params,
-      1,
-      NULL,
-      1
-    ) != pdPASS) {
-      delete params;
-      request->send(500, "application/json", "{\"success\":false,\"message\":\"Nedostatok pamäte\"}");
-      return;
-    }
-    request->send(202, "application/json", "{\"success\":true,\"message\":\"Rolling Codes spustené\"}");
-  });
-  
-  server.on("/rollStop", HTTP_POST, [](AsyncWebServerRequest *request){
-    rollingShouldStop = true;
-    request->send(200, "application/json", "{\"success\":true,\"message\":\"Zastavujem Rolling Codes\"}");
-  });
-  
-  server.on("/transmit", HTTP_POST, [](AsyncWebServerRequest *request){
-    if (request->hasParam("code", true)) {
-      long code = request->getParam("code", true)->value().toInt();
-      if (code > 0 && code <= 4294967295) {
-        int bitLength = getBitLengthForCode(code);
-        transmitCodeCC1101(code, bitLength);
-        request->send(200, "text/plain", "Odoslané");
-      } else {
-        request->send(400, "text/plain", "Neplatný kód");
-      }
-    } else {
-      request->send(400, "text/plain", "Chýba kód");
-    }
-  });
-  
-  server.on("/transmit3", HTTP_POST, [](AsyncWebServerRequest *request){
-    if (request->hasParam("code", true)) {
-      long code = request->getParam("code", true)->value().toInt();
-      if (code > 0 && code <= 4294967295) {
-        int bitLength = getBitLengthForCode(code);
-        for (int i = 0; i < 3; i++) {
-          transmitCodeCC1101(code, bitLength);
-          delay(1000);
+        int id     = req->getParam("id",     true)->value().toInt();
+        int repeat = req->hasParam("repeat", true)
+                     ? req->getParam("repeat", true)->value().toInt() : 1;
+        if (id < 0 || id >= storeCount) {
+            req->send(404, "text/plain", "Záznam nenájdený");
+            return;
         }
-        request->send(200, "text/plain", "Odoslané 3x");
-      } else {
-        request->send(400, "text/plain", "Neplatný kód");
-      }
-    } else {
-      request->send(400, "text/plain", "Chýba kód");
-    }
-  });
-  
-  server.on("/saveManual", HTTP_POST, [](AsyncWebServerRequest *request){
-    if (request->hasParam("code", true) && request->hasParam("name", true)) {
-      long code = request->getParam("code", true)->value().toInt();
-      String name = request->getParam("name", true)->value();
-      if (code > 0 && code <= 4294967295) {
-        saveCodeToEEPROM(code, 24, name.c_str());
-        request->send(200, "text/plain", "OK");
-        printEEPROMStatus();
-      } else {
-        request->send(400, "text/plain", "Neplatný kód");
-      }
-    } else {
-      request->send(400, "text/plain", "Missing parameters");
-    }
-  });
-  
-  server.on("/updateName", HTTP_POST, [](AsyncWebServerRequest *request){
-    if (request->hasParam("code", true) && request->hasParam("name", true)) {
-      long code = request->getParam("code", true)->value().toInt();
-      String newName = request->getParam("name", true)->value();
-      updateNameInEEPROM(code, newName.c_str());
-      request->send(200, "text/plain", "OK");
-    } else {
-      request->send(400, "text/plain", "Missing parameters");
-    }
-  });
-  
-  server.on("/delete", HTTP_GET, [](AsyncWebServerRequest *request){
-    if (request->hasParam("code")) {
-      long code = request->getParam("code")->value().toInt();
-      deleteCodeFromEEPROM(code);
-      request->send(200, "text/plain", "Vymazané");
-      printEEPROMStatus();
-    } else {
-      request->send(400, "text/plain", "Chyba");
-    }
-  });
-  
-  server.on("/clear", HTTP_GET, [](AsyncWebServerRequest *request){
-    clearAllCodesInEEPROM();
-    request->send(200, "text/plain", "Všetko vymazané");
-    printEEPROMStatus();
-  });
-  
-  ws.onEvent(onWsEvent);
-  server.addHandler(&ws);
-  server.begin();
-  Serial.println("Server: http://192.168.4.1");
+        // Odosielanie v tasku aby neblokoval HTTP
+        struct TxP { int id; int rep; };
+        TxP* p = new TxP{id, repeat};
+        xTaskCreate([](void* a) {
+            TxP* pp = (TxP*)a;
+            transmitItem(store[pp->id], pp->rep);
+            String msg = "{\"type\":\"tx_done\",\"code\":"
+                       + String(store[pp->id].sigType == 0
+                                ? store[pp->id].rcCode : 0)
+                       + ",\"repeat\":" + String(pp->rep) + "}";
+            wsBroadcast(msg);
+            delete pp;
+            vTaskDelete(NULL);
+        }, "tx", 4096, p, 2, NULL);
+        req->send(200, "text/plain", "OK");
+    });
+
+    // ── Transmit raw OOK (bez uloženia) ───────────────────────────────────
+    server.on("/transmitRaw", HTTP_POST, [](AsyncWebServerRequest* req) {
+        auto gp = [&](const char* n, const char* d) -> String {
+            return req->hasParam(n,true) ? req->getParam(n,true)->value() : d;
+        };
+        CodeItem tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        strncpy(tmp.name, "Temp TX", 31);
+        tmp.rcCode       = gp("code",   "0").toInt();
+        tmp.frequency    = gp("freq",  "433.92").toFloat();
+        tmp.modulation   = MOD_OOK;
+        tmp.dataRate     = gp("dr",    "3.79").toFloat();
+        tmp.bandwidth    = gp("bw",    "812.5").toFloat();
+        tmp.txPower      = (int8_t)gp("pwr",   "12").toInt();
+        tmp.rcProtocol   = (uint8_t)gp("proto", "1").toInt();
+        tmp.rcPulseLen   = (uint16_t)gp("pulse","350").toInt();
+        tmp.rcBits       = (uint8_t)gp("bits",  "24").toInt();
+        tmp.syncMode     = 2;
+        tmp.syncWordH    = 0xD3; tmp.syncWordL = 0x91;
+        tmp.pktLen       = 10;
+        tmp.sigType      = SIG_OOK;
+        int rep = gp("repeat", "1").toInt();
+
+        CodeItem* heap = new CodeItem(tmp);
+        xTaskCreate([](void* a) {
+            CodeItem* item = (CodeItem*)a;
+            transmitItem(*item, 1);
+            wsBroadcast("{\"type\":\"tx_done\",\"code\":" + String(item->rcCode) + ",\"repeat\":1}");
+            delete item;
+            vTaskDelete(NULL);
+        }, "txr", 4096, heap, 2, NULL);
+        req->send(200, "text/plain", "OK");
+    });
+
+    // ── Transmit raw FSK hex (bez uloženia) ───────────────────────────────
+    server.on("/transmitRawHex", HTTP_POST, [](AsyncWebServerRequest* req) {
+        auto gp = [&](const char* n, const char* d) -> String {
+            return req->hasParam(n,true) ? req->getParam(n,true)->value() : d;
+        };
+        String hex = gp("hex", "");
+        if (hex.length() < 2) { req->send(400, "text/plain", "Chýba hex"); return; }
+
+        CodeItem tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        strncpy(tmp.name, "Temp TX", 31);
+        tmp.frequency    = gp("freq", "433.92").toFloat();
+        tmp.modulation   = (uint8_t)gp("mod",  "0").toInt();
+        tmp.dataRate     = gp("dr",   "3.79").toFloat();
+        tmp.bandwidth    = gp("bw",   "812.5").toFloat();
+        tmp.txPower      = (int8_t)gp("pwr",   "12").toInt();
+        tmp.syncMode     = (uint8_t)gp("sm",   "2").toInt();
+        String sw = gp("sync", "D391");
+        while (sw.length() < 4) sw = "0" + sw;
+        tmp.syncWordH    = strtoul(sw.substring(0,2).c_str(), nullptr, 16);
+        tmp.syncWordL    = strtoul(sw.substring(2,4).c_str(), nullptr, 16);
+        tmp.pktLen       = (uint8_t)gp("pl",   "10").toInt();
+        tmp.sigType      = SIG_FSK;
+        tmp.rawLen       = hexToBytes(hex.c_str(), tmp.rawData, RAW_DATA_MAX);
+
+        CodeItem* heap = new CodeItem(tmp);
+        xTaskCreate([](void* a) {
+            CodeItem* item = (CodeItem*)a;
+            transmitItem(*item, 1);
+            wsBroadcast("{\"type\":\"tx_done\",\"code\":0,\"repeat\":1}");
+            delete item;
+            vTaskDelete(NULL);
+        }, "txfsk", 4096, heap, 2, NULL);
+        req->send(200, "text/plain", "OK");
+    });
+
+    // ── Save manual OOK ───────────────────────────────────────────────────
+    server.on("/saveManual", HTTP_POST, [](AsyncWebServerRequest* req) {
+        auto gp = [&](const char* n, const char* d) -> String {
+            return req->hasParam(n,true) ? req->getParam(n,true)->value() : d;
+        };
+        uint32_t code = gp("code", "0").toInt();
+        if (code < 1) { req->send(400, "text/plain", "Neplatný kód"); return; }
+
+        CodeItem item;
+        memset(&item, 0, sizeof(item));
+        strncpy(item.name, gp("name", "Manual").c_str(), 31);
+        item.frequency   = gp("freq", "433.92").toFloat();
+        item.modulation  = MOD_OOK;
+        item.dataRate    = gp("dr",   "3.79").toFloat();
+        item.bandwidth   = gp("bw",   "812.5").toFloat();
+        item.txPower     = (int8_t)gp("pwr",   "12").toInt();
+        item.syncMode    = 2;
+        item.syncWordH   = 0xD3; item.syncWordL = 0x91;
+        item.pktLen      = 10;
+        item.sigType     = SIG_OOK;
+        item.rcCode      = code;
+        item.rcProtocol  = (uint8_t)gp("proto","1").toInt();
+        item.rcPulseLen  = (uint16_t)gp("pulse","350").toInt();
+        item.rcBits      = (uint8_t)gp("bits", "24").toInt();
+        item.lastRssi    = -99;
+
+        if (!eepromSave(item)) { req->send(503, "text/plain", "Pamäť plná"); return; }
+        req->send(200, "text/plain", "OK");
+    });
+
+    // ── Save raw FSK ──────────────────────────────────────────────────────
+    server.on("/saveRaw", HTTP_POST, [](AsyncWebServerRequest* req) {
+        auto gp = [&](const char* n, const char* d) -> String {
+            return req->hasParam(n,true) ? req->getParam(n,true)->value() : d;
+        };
+        String hex = gp("hex", "");
+        if (hex.length() < 2) { req->send(400, "text/plain", "Chýba hex"); return; }
+
+        CodeItem item;
+        memset(&item, 0, sizeof(item));
+        strncpy(item.name, gp("name", "Raw FSK").c_str(), 31);
+        item.frequency   = gp("freq", "433.92").toFloat();
+        item.modulation  = (uint8_t)gp("mod", "0").toInt();
+        item.dataRate    = gp("dr",   "3.79").toFloat();
+        item.bandwidth   = gp("bw",   "812.5").toFloat();
+        item.txPower     = (int8_t)gp("pwr",  "12").toInt();
+        item.syncMode    = (uint8_t)gp("sm",  "2").toInt();
+        String sw = gp("sync", "D391");
+        while (sw.length() < 4) sw = "0" + sw;
+        item.syncWordH   = strtoul(sw.substring(0,2).c_str(), nullptr, 16);
+        item.syncWordL   = strtoul(sw.substring(2,4).c_str(), nullptr, 16);
+        item.pktLen      = (uint8_t)gp("pl",  "10").toInt();
+        item.sigType     = SIG_FSK;
+        int n = hexToBytes(hex.c_str(), item.rawData, RAW_DATA_MAX);
+        if (n < 0) { req->send(400, "text/plain", "Neplatný hex"); return; }
+        item.rawLen      = n;
+        item.lastRssi    = -99;
+
+        if (!eepromSave(item)) { req->send(503, "text/plain", "Pamäť plná"); return; }
+        req->send(200, "text/plain", "OK");
+    });
+
+    // ── Delete ────────────────────────────────────────────────────────────
+    server.on("/delete", HTTP_GET, [](AsyncWebServerRequest* req) {
+        if (!req->hasParam("id")) { req->send(400, "text/plain", "Chýba id"); return; }
+        int id = req->getParam("id")->value().toInt();
+        eepromDelete(id);
+        req->send(200, "text/plain", "OK");
+    });
+
+    // ── Clear all ─────────────────────────────────────────────────────────
+    server.on("/clear", HTTP_GET, [](AsyncWebServerRequest* req) {
+        eepromClear();
+        req->send(200, "text/plain", "OK");
+    });
+
+    ws.onEvent(onWsEvent);
+    server.addHandler(&ws);
+    server.begin();
+
+    Serial.println("╚══ Server: http://192.168.4.1 ══╝\n");
 }
 
-// === LOOP ===
+// ─────────────────────────────────────────────────────────────────────────
+// Globálne pre OOK parametre pri zachytávaní
+// (plnené z HTTP /receive handlera)
+// ─────────────────────────────────────────────────────────────────────────
+// Tieto premenné sa naplnia v /receive handleri a použijú v loop():
+static uint8_t  gRxOokProto = 1;
+static uint16_t gRxOokPulse = 350;
+static uint8_t  gRxOokBits  = 24;
+
+// ─────────────────────────────────────────────────────────────────────────
+// LOOP
+// ─────────────────────────────────────────────────────────────────────────
 void loop() {
-  if (isReceiving && (millis() - receiveStartTime) < 3000) {
-    // CC1101 prijímanie
-    uint8_t packet[8];
-    uint8_t len = radio.receiveData(packet, sizeof(packet));
-    
-    if (len > 0) {
-      // Konverzia bajtov na long
-      long value = 0;
-      for (int i = 0; i < len && i < 4; i++) {
-        value |= ((long)packet[i] << (i * 8));
-      }
-      
-      // Detekcia dĺžky bitov (jednoduchá heuristika)
-      int bits = len * 8;
-      if (value > 0 && bits >= 8 && bits <= 64) {
-        lastValidCode = value;
-        lastValidBitLength = bits;
-        Serial.printf("📡 CC1101 Zachytený signál: %ld (%d bitov)\n", value, bits);
-      }
-    }
-  } else if (isReceiving) {
-    isReceiving = false;
-    if (lastValidCode != -1) {
-      saveCodeToEEPROM(lastValidCode, lastValidBitLength, pendingName.c_str());
-      Serial.printf("✅ CC1101 Uložený: %ld (%d bitov, meno: %s)\n", lastValidCode, lastValidBitLength, pendingName.c_str());
-      printEEPROMStatus();
-      
-      // WebSocket správa
-      String msg = "{\"type\":\"signal_received\",\"code\":" + String(lastValidCode) + 
-                   ",\"name\":\"" + pendingName + "\",\"bitLength\":" + String(lastValidBitLength) + "}";
-      ws.textAll(msg);
-    } else {
-      Serial.println("❌ CC1101 Žiadny signál");
-      ws.textAll("{\"type\":\"signal_timeout\"}");
-    }
-    lastValidCode = -1;
-    lastValidBitLength = 0;
-  }
-  delay(10);
-}
+    // ── Aktívne zachytávanie ──────────────────────────────────────────────
+    if (rxActive) {
+        bool gotSignal = false;
 
-// ✅ DEFINÍCIA FUNKCIE
-int getBitLengthForCode(long code) {
-  for (int i = 0; i < codeCount; i++) {
-    if (savedCodes[i].code == code) {
-      return savedCodes[i].bitLength;
+        // OOK: RCSwitch
+        if (rxModulation == MOD_OOK) {
+            if (rcRX.available()) {
+                unsigned long code     = rcRX.getReceivedValue();
+                unsigned int  bits     = rcRX.getReceivedBitlength();
+                unsigned int  proto    = rcRX.getReceivedProtocol();
+                unsigned int  pulse    = rcRX.getReceivedDelay();
+                int8_t        rssi     = (int8_t)ELECHOUSE_cc1101.getRssi();
+
+                if (code != 0) {
+                    rxActive = false;
+                    gotSignal = true;
+                    rcRX.resetAvailable();
+
+                    CodeItem item;
+                    memset(&item, 0, sizeof(item));
+                    strncpy(item.name, rxPendingName.c_str(), 31);
+                    item.frequency   = rxFrequency;
+                    item.modulation  = MOD_OOK;
+                    item.dataRate    = rxDataRate;
+                    item.bandwidth   = rxBandwidth;
+                    item.txPower     = rxTxPower;
+                    item.syncMode    = rxSyncMode;
+                    item.syncWordH   = rxSyncH;
+                    item.syncWordL   = rxSyncL;
+                    item.pktLen      = rxPktLen;
+                    item.sigType     = SIG_OOK;
+                    item.rcCode      = code;
+                    item.rcProtocol  = proto;
+                    item.rcPulseLen  = pulse;
+                    item.rcBits      = bits;
+                    item.lastRssi    = rssi;
+
+                    eepromSave(item);
+
+                    String msg = "{\"type\":\"signal_received\""
+                                 ",\"name\":\"" + escapeJson(item.name) + "\""
+                                 ",\"rcCode\":"    + String(code)  +
+                                 ",\"rcProtocol\":" + String(proto) +
+                                 ",\"rcPulseLen\":" + String(pulse) +
+                                 ",\"rcBits\":"     + String(bits)  +
+                                 ",\"rssi\":"       + String(rssi)  +
+                                 "}";
+                    wsBroadcast(msg);
+                    Serial.printf("✅ OOK: %lu (proto %u, %uµs, %ub, RSSI %ddBm)\n",
+                                  code, proto, pulse, bits, rssi);
+                }
+            }
+        }
+
+        // FSK / GFSK / MSK / 4-FSK: packet mode
+        else {
+            if (ELECHOUSE_cc1101.CheckReceiveFlag()) {
+                uint8_t buf[64];
+                uint8_t len = ELECHOUSE_cc1101.ReceiveData(buf);
+                int8_t  rssi = (int8_t)ELECHOUSE_cc1101.getRssi();
+                int8_t  lqi  = (int8_t)ELECHOUSE_cc1101.getLqi();
+
+                if (len > 0 && len <= RAW_DATA_MAX) {
+                    rxActive = false;
+                    gotSignal = true;
+
+                    CodeItem item;
+                    memset(&item, 0, sizeof(item));
+                    strncpy(item.name, rxPendingName.c_str(), 31);
+                    item.frequency   = rxFrequency;
+                    item.modulation  = rxModulation;
+                    item.dataRate    = rxDataRate;
+                    item.bandwidth   = rxBandwidth;
+                    item.txPower     = rxTxPower;
+                    item.syncMode    = rxSyncMode;
+                    item.syncWordH   = rxSyncH;
+                    item.syncWordL   = rxSyncL;
+                    item.pktLen      = rxPktLen;
+                    item.sigType     = SIG_FSK;
+                    memcpy(item.rawData, buf, len);
+                    item.rawLen      = len;
+                    item.lastRssi    = rssi;
+
+                    eepromSave(item);
+
+                    // Hex string pre WS
+                    String rawHex = "";
+                    for (int i = 0; i < len; i++) {
+                        char h[3]; sprintf(h, "%02X", buf[i]); rawHex += h;
+                    }
+
+                    String msg = "{\"type\":\"fsk_received\""
+                                 ",\"name\":\""  + escapeJson(item.name) + "\""
+                                 ",\"rawHex\":\"" + rawHex + "\""
+                                 ",\"rawLen\":"   + String(len)  +
+                                 ",\"rssi\":"     + String(rssi) +
+                                 ",\"lqi\":"      + String(lqi)  +
+                                 "}";
+                    wsBroadcast(msg);
+                    Serial.printf("✅ FSK: %dB RSSI=%ddBm LQI=%d hex=%s\n",
+                                  len, rssi, lqi, rawHex.c_str());
+
+                    ELECHOUSE_cc1101.SetRx();  // späť do RX
+                }
+            }
+        }
+
+        // Timeout
+        if (!gotSignal && rxActive && (millis() - rxStartMs > RECEIVE_TIMEOUT)) {
+            rxActive = false;
+            wsBroadcast("{\"type\":\"signal_timeout\"}");
+            Serial.println("❌ Timeout — žiadny signál");
+            // Vrátiť do predvoleného stavu
+            cc1101Configure(433.92f, MOD_OOK, 3.79f, 812.5f, 12,
+                            2, 0xD3, 0x91, 10);
+            enterRxOOK();
+        }
     }
-  }
-  return 24; // Default pre neznáme kódy
+
+    ws.cleanupClients();
+    delay(1);
 }
